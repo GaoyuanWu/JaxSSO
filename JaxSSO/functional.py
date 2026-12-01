@@ -25,10 +25,13 @@ class _MeshAux:
         "ndof",
         "known_id",
         "unknown_id",
+        "dof_to_free",
         "n_beamcol",
         "cnct_beamcols",
         "n_quad",
         "cnct_quads",
+        "n_truss",
+        "cnct_trusses",
         "_hash",
     )
 
@@ -41,16 +44,35 @@ class _MeshAux:
         cnct_beamcols: np.ndarray,
         n_quad: int,
         cnct_quads: np.ndarray,
+        n_truss: int = 0,
+        cnct_trusses: Optional[np.ndarray] = None,
     ):
         self.ndof = int(ndof)
         self.known_id = np.asarray(known_id, dtype=np.int32).copy()
         self.unknown_id = np.asarray(unknown_id, dtype=np.int32).copy()
+
+        dof_to_free = np.full(self.ndof, -1, dtype=np.int32)
+        dof_to_free[self.unknown_id] = np.arange(self.unknown_id.shape[0], dtype=np.int32)
+        self.dof_to_free = dof_to_free
+
         self.n_beamcol = int(n_beamcol)
         self.cnct_beamcols = np.asarray(cnct_beamcols, dtype=np.int32).reshape(self.n_beamcol, 2).copy()
         self.n_quad = int(n_quad)
         self.cnct_quads = np.asarray(cnct_quads, dtype=np.int32).reshape(self.n_quad, 4).copy()
+        self.n_truss = int(n_truss)
+        if cnct_trusses is None or self.n_truss == 0:
+            self.cnct_trusses = np.zeros((0, 2), dtype=np.int32)
+        else:
+            self.cnct_trusses = np.asarray(cnct_trusses, dtype=np.int32).reshape(self.n_truss, 2).copy()
 
-        for arr in (self.known_id, self.unknown_id, self.cnct_beamcols, self.cnct_quads):
+        for arr in (
+            self.known_id,
+            self.unknown_id,
+            self.dof_to_free,
+            self.cnct_beamcols,
+            self.cnct_quads,
+            self.cnct_trusses,
+        ):
             arr.flags.writeable = False
 
         self._hash = hash(
@@ -58,9 +80,11 @@ class _MeshAux:
                 self.ndof,
                 self.n_beamcol,
                 self.n_quad,
+                self.n_truss,
                 self.known_id.tobytes(),
                 self.cnct_beamcols.tobytes(),
                 self.cnct_quads.tobytes(),
+                self.cnct_trusses.tobytes(),
             )
         )
 
@@ -74,9 +98,11 @@ class _MeshAux:
             self.ndof == other.ndof
             and self.n_beamcol == other.n_beamcol
             and self.n_quad == other.n_quad
+            and self.n_truss == other.n_truss
             and np.array_equal(self.known_id, other.known_id)
             and np.array_equal(self.cnct_beamcols, other.cnct_beamcols)
             and np.array_equal(self.cnct_quads, other.cnct_quads)
+            and np.array_equal(self.cnct_trusses, other.cnct_trusses)
         )
 
 
@@ -98,6 +124,8 @@ class FEMesh:
         cnct_beamcols: np.ndarray,
         n_quad: int,
         cnct_quads: np.ndarray,
+        n_truss: int = 0,
+        cnct_trusses: Optional[np.ndarray] = None,
         _aux: Optional[_MeshAux] = None,
     ):
         self._aux = _aux if _aux is not None else _MeshAux(
@@ -108,6 +136,8 @@ class FEMesh:
             cnct_beamcols=cnct_beamcols,
             n_quad=n_quad,
             cnct_quads=cnct_quads,
+            n_truss=n_truss,
+            cnct_trusses=cnct_trusses,
         )
 
     @property
@@ -127,6 +157,10 @@ class FEMesh:
         return self._aux.unknown_id
 
     @property
+    def dof_to_free(self) -> np.ndarray:
+        return self._aux.dof_to_free
+
+    @property
     def n_beamcol(self) -> int:
         return self._aux.n_beamcol
 
@@ -142,6 +176,14 @@ class FEMesh:
     def cnct_quads(self) -> np.ndarray:
         return self._aux.cnct_quads
 
+    @property
+    def n_truss(self) -> int:
+        return self._aux.n_truss
+
+    @property
+    def cnct_trusses(self) -> np.ndarray:
+        return self._aux.cnct_trusses
+
     def tree_flatten(self):
         return (), self._aux
 
@@ -156,30 +198,31 @@ class FEMesh:
             cnct_beamcols=aux_data.cnct_beamcols,
             n_quad=aux_data.n_quad,
             cnct_quads=aux_data.cnct_quads,
+            n_truss=aux_data.n_truss,
+            cnct_trusses=aux_data.cnct_trusses,
             _aux=aux_data,
         )
 
 
 class FEParams(NamedTuple):
     """
-    Differentiable JAX PyTree holding nodal coordinates, element properties, and loads.
+    Differentiable JAX PyTree holding nodal coordinates, element properties, loads, and BCs.
 
-    Attributes
-    ----------
-    crds : jnp.ndarray
-        Nodal coordinates of shape `(n_node, 3)`.
-    prop_beamcols : jnp.ndarray
-        Beam-column properties `[E, G, Iy, Iz, J, A]` of shape `(n_beamcol, 6)`.
-    prop_quads : jnp.ndarray
-        MITC4 quad properties `[t, E, nu, kx_mod, ky_mod]` of shape `(n_quad, 5)`.
-    nodal_loads : jnp.ndarray
-        Global external nodal load vector of shape `(ndof,)`.
+    Required fields maintain full backward compatibility with 4-argument construction;
+    optional fields (`None` by default) become differentiable PyTree leaves when populated.
     """
 
     crds: jnp.ndarray
     prop_beamcols: jnp.ndarray
     prop_quads: jnp.ndarray
     nodal_loads: jnp.ndarray
+    prop_trusses: Optional[jnp.ndarray] = None
+    u_known: Optional[jnp.ndarray] = None
+    rho_beamcols: Optional[jnp.ndarray] = None
+    rho_quads: Optional[jnp.ndarray] = None
+    rho_trusses: Optional[jnp.ndarray] = None
+    quad_pressures: Optional[jnp.ndarray] = None
+    gravity_vec: Optional[jnp.ndarray] = None
 
 
 def from_model(model) -> Tuple[FEMesh, FEParams]:
@@ -187,6 +230,7 @@ def from_model(model) -> Tuple[FEMesh, FEParams]:
     if not getattr(model, "_is_ready", False):
         model.model_ready()
 
+    n_truss = getattr(model, "n_truss", 0)
     mesh = FEMesh(
         ndof=model.ndof,
         known_id=model.known_id,
@@ -195,14 +239,47 @@ def from_model(model) -> Tuple[FEMesh, FEParams]:
         cnct_beamcols=model.cnct_beamcols,
         n_quad=model.n_quad,
         cnct_quads=model.cnct_quads,
+        n_truss=n_truss,
+        cnct_trusses=getattr(model, "cnct_trusses", None),
+    )
+    prop_trusses = (
+        jnp.asarray(model.prop_trusses, dtype=float) if n_truss > 0 else None
     )
     params = FEParams(
         crds=jnp.asarray(model.crds, dtype=float),
         prop_beamcols=jnp.asarray(model.prop_beamcols, dtype=float),
         prop_quads=jnp.asarray(model.prop_quads, dtype=float),
         nodal_loads=jnp.asarray(model.nodal_loads, dtype=float),
+        prop_trusses=prop_trusses,
+        u_known=getattr(model, "u_known", None),
+        rho_beamcols=getattr(model, "rho_beamcols", None),
+        rho_quads=getattr(model, "rho_quads", None),
+        rho_trusses=getattr(model, "rho_trusses", None),
+        quad_pressures=getattr(model, "quad_pressures", None),
+        gravity_vec=getattr(model, "gravity_vec", None),
     )
     return mesh, params
+
+
+def _auto_lock_pure_truss_rotations(
+    known_dofs: np.ndarray,
+    cnct_bc: np.ndarray,
+    cnct_qd: np.ndarray,
+    cnct_tr: np.ndarray,
+) -> np.ndarray:
+    """Auto-restrain zero-stiffness rotational DOFs `[rx, ry, rz]` on pure-truss nodes."""
+    if cnct_tr.shape[0] == 0:
+        return np.unique(known_dofs)
+
+    bending_nodes = set(cnct_bc.ravel().tolist()) | set(cnct_qd.ravel().tolist())
+    truss_nodes = set(cnct_tr.ravel().tolist())
+    extra = []
+    for nid in sorted(truss_nodes - bending_nodes):
+        base = int(nid) * 6
+        extra.extend((base + 3, base + 4, base + 5))
+    if not extra:
+        return np.unique(known_dofs)
+    return np.unique(np.concatenate([known_dofs, np.asarray(extra, dtype=np.int32)]))
 
 
 def from_arrays(
@@ -213,15 +290,20 @@ def from_arrays(
     cnct_quads=None,
     prop_quads=None,
     nodal_loads=None,
+    cnct_trusses=None,
+    prop_trusses=None,
+    u_known=None,
+    rho_beamcols=None,
+    rho_quads=None,
+    rho_trusses=None,
+    quad_pressures=None,
+    gravity_vec=None,
+    auto_lock_truss_rotations: bool = True,
 ) -> Tuple[FEMesh, FEParams]:
     """Vectorized constructor building `(FEMesh, FEParams)` directly from arrays without loops."""
     crds_arr = jnp.asarray(crds, dtype=float)
     n_node = int(crds_arr.shape[0])
     ndof = 6 * n_node
-
-    known_id = np.unique(np.asarray(known_dofs, dtype=np.int32).ravel())
-    all_indices = np.arange(ndof, dtype=np.int32)
-    unknown_id = np.setdiff1d(all_indices, known_id, assume_unique=True)
 
     if cnct_beamcols is None or len(cnct_beamcols) == 0:
         cnct_bc = np.zeros((0, 2), dtype=np.int32)
@@ -237,6 +319,28 @@ def from_arrays(
         cnct_qd = np.asarray(cnct_quads, dtype=np.int32).reshape(-1, 4)
         prop_qd = jnp.asarray(prop_quads, dtype=float).reshape(cnct_qd.shape[0], 5)
 
+    if cnct_trusses is None or len(cnct_trusses) == 0:
+        cnct_tr = np.zeros((0, 2), dtype=np.int32)
+        prop_tr = None
+    else:
+        cnct_tr = np.asarray(cnct_trusses, dtype=np.int32).reshape(-1, 2)
+        prop_tr = jnp.asarray(prop_trusses, dtype=float).reshape(cnct_tr.shape[0], 2)
+
+    user_known = np.unique(np.asarray(known_dofs, dtype=np.int32).ravel())
+    if auto_lock_truss_rotations and cnct_tr.shape[0] > 0:
+        known_id = _auto_lock_pure_truss_rotations(user_known, cnct_bc, cnct_qd, cnct_tr)
+        if u_known is not None and known_id.shape[0] != user_known.shape[0]:
+            u_map = jnp.zeros((ndof,), dtype=float).at[user_known].set(jnp.asarray(u_known, dtype=float))
+            u_known_arr = u_map[known_id]
+        else:
+            u_known_arr = None if u_known is None else jnp.asarray(u_known, dtype=float)
+    else:
+        known_id = user_known
+        u_known_arr = None if u_known is None else jnp.asarray(u_known, dtype=float)
+
+    all_indices = np.arange(ndof, dtype=np.int32)
+    unknown_id = np.setdiff1d(all_indices, known_id, assume_unique=True)
+
     loads_arr = (
         jnp.zeros((ndof,), dtype=float)
         if nodal_loads is None
@@ -251,25 +355,48 @@ def from_arrays(
         cnct_beamcols=cnct_bc,
         n_quad=cnct_qd.shape[0],
         cnct_quads=cnct_qd,
+        n_truss=cnct_tr.shape[0],
+        cnct_trusses=cnct_tr,
     )
     params = FEParams(
         crds=crds_arr,
         prop_beamcols=prop_bc,
         prop_quads=prop_qd,
         nodal_loads=loads_arr,
+        prop_trusses=prop_tr,
+        u_known=u_known_arr,
+        rho_beamcols=None if rho_beamcols is None else jnp.asarray(rho_beamcols, dtype=float),
+        rho_quads=None if rho_quads is None else jnp.asarray(rho_quads, dtype=float),
+        rho_trusses=None if rho_trusses is None else jnp.asarray(rho_trusses, dtype=float),
+        quad_pressures=None if quad_pressures is None else jnp.asarray(quad_pressures, dtype=float),
+        gravity_vec=None if gravity_vec is None else jnp.asarray(gravity_vec, dtype=float),
     )
     return mesh, params
 
 
-def select_solver_fn(which_solver: str = "sparse", enforce_scipy_sparse: bool = True):
-    """Return the linear solver callable matching `which_solver`."""
-    if which_solver == "dense":
-        return solver.jax_dense_solve
-    if which_solver == "sparse":
-        if enforce_scipy_sparse or jax.default_backend() != "gpu":
-            return solver.sci_sparse_solve
-        return solver.jax_sparse_solve
-    raise ValueError(f"Unknown solver '{which_solver}'. Expected 'dense' or 'sparse'.")
+def select_solver_fn(
+    which_solver: str = "sparse",
+    enforce_scipy_sparse: bool = True,
+    bc_method: str = "partitioned",
+):
+    """Return the linear solver callable matching `(which_solver, bc_method)`."""
+    if bc_method == "partitioned":
+        if which_solver == "dense":
+            return solver.dense_partitioned_solve
+        if which_solver == "sparse":
+            return solver.sci_partitioned_solve
+        if which_solver == "cg":
+            return solver.cg_partitioned_solve
+        raise ValueError(f"Unknown solver '{which_solver}'. Expected 'dense', 'sparse', or 'cg'.")
+    if bc_method == "augmented":
+        if which_solver == "dense":
+            return solver.jax_dense_solve
+        if which_solver == "sparse":
+            if enforce_scipy_sparse or jax.default_backend() != "gpu":
+                return solver.sci_sparse_solve
+            return solver.jax_sparse_solve
+        raise ValueError(f"Solver '{which_solver}' requires bc_method='partitioned'.")
+    raise ValueError(f"Unknown bc_method '{bc_method}'. Expected 'partitioned' or 'augmented'.")
 
 
 def assemble_k(mesh: FEMesh, params: FEParams):
@@ -283,46 +410,103 @@ def assemble_k(mesh: FEMesh, params: FEParams):
         mesh.n_quad,
         mesh.cnct_quads,
         params.prop_quads,
+        n_truss=mesh.n_truss,
+        cnct_trusses=mesh.cnct_trusses,
+        prop_trusses=params.prop_trusses,
     )
 
 
-def assemble_system(mesh: FEMesh, params: FEParams):
-    """Assemble the augmented saddle-point system `(K_aug, f_aug)`."""
-    k_aug = assemblemodel.K_aug_func(
+def assemble_loads(mesh: FEMesh, params: FEParams) -> jnp.ndarray:
+    """Assemble total differentiable external loads (point loads + gravity + shell pressure)."""
+    return assemblemodel.total_loads_func(
         params.crds,
         mesh.ndof,
-        mesh.known_id,
-        mesh.n_beamcol,
-        mesh.cnct_beamcols,
-        params.prop_beamcols,
-        mesh.n_quad,
-        mesh.cnct_quads,
-        params.prop_quads,
+        params.nodal_loads,
+        n_beamcol=mesh.n_beamcol,
+        cnct_beamcols=mesh.cnct_beamcols,
+        prop_beamcols=params.prop_beamcols,
+        rho_beamcols=params.rho_beamcols,
+        n_quad=mesh.n_quad,
+        cnct_quads=mesh.cnct_quads,
+        prop_quads=params.prop_quads,
+        rho_quads=params.rho_quads,
+        quad_pressures=params.quad_pressures,
+        n_truss=mesh.n_truss,
+        cnct_trusses=mesh.cnct_trusses,
+        prop_trusses=params.prop_trusses,
+        rho_trusses=params.rho_trusses,
+        gravity_vec=params.gravity_vec,
     )
-    f_aug = assemblemodel.f_aug_func(params.nodal_loads, mesh.known_id)
-    return k_aug, f_aug
 
 
-@partial(jax.jit, static_argnames=("which_solver", "enforce_scipy_sparse"))
+def assemble_system(mesh: FEMesh, params: FEParams, bc_method: str = "partitioned"):
+    """Assemble either `(K_uu, b_free)` (`bc_method='partitioned'`) or `(K_aug, f_aug)` (`'augmented'`)."""
+    loads = assemble_loads(mesh, params)
+    if bc_method == "partitioned":
+        k_bcoo = assemble_k(mesh, params)
+        return assemblemodel.partition_system(
+            k_bcoo,
+            loads,
+            mesh.unknown_id,
+            mesh.known_id,
+            mesh.dof_to_free,
+            u_known=params.u_known,
+        )
+    if bc_method == "augmented":
+        k_bcoo = assemble_k(mesh, params)
+        k_aug = assemblemodel.K_aug_func(
+            params.crds,
+            mesh.ndof,
+            mesh.known_id,
+            mesh.n_beamcol,
+            mesh.cnct_beamcols,
+            params.prop_beamcols,
+            mesh.n_quad,
+            mesh.cnct_quads,
+            params.prop_quads,
+            n_truss=mesh.n_truss,
+            cnct_trusses=mesh.cnct_trusses,
+            prop_trusses=params.prop_trusses,
+        )
+        f_aug = assemblemodel.f_aug_func(loads, mesh.known_id, u_known=params.u_known, K_bcoo=k_bcoo)
+        return k_aug, f_aug
+    raise ValueError(f"Unknown bc_method '{bc_method}'. Expected 'partitioned' or 'augmented'.")
+
+
+@partial(jax.jit, static_argnames=("which_solver", "enforce_scipy_sparse", "bc_method"))
 def fe_solve(
     mesh: FEMesh,
     params: FEParams,
     which_solver: str = "sparse",
     enforce_scipy_sparse: bool = True,
+    bc_method: str = "partitioned",
 ) -> jnp.ndarray:
     """Pure functional forward FEA solve returning global displacements `u` of shape `(ndof,)`."""
-    k_aug, f_aug = assemble_system(mesh, params)
-    solve_fn = select_solver_fn(which_solver, enforce_scipy_sparse)
-    return solve_fn(k_aug, f_aug)[: mesh.ndof]
+    solve_fn = select_solver_fn(which_solver, enforce_scipy_sparse, bc_method=bc_method)
+    lhs, rhs = assemble_system(mesh, params, bc_method=bc_method)
+    if bc_method == "partitioned":
+        u_free = solve_fn(lhs, rhs)
+        return assemblemodel.reconstruct_u(
+            u_free, mesh.ndof, mesh.unknown_id, mesh.known_id, u_known=params.u_known
+        )
+    return solve_fn(lhs, rhs)[: mesh.ndof]
 
 
-@partial(jax.jit, static_argnames=("which_solver", "enforce_scipy_sparse"))
+@partial(jax.jit, static_argnames=("which_solver", "enforce_scipy_sparse", "bc_method"))
 def strain_energy(
     mesh: FEMesh,
     params: FEParams,
     which_solver: str = "sparse",
     enforce_scipy_sparse: bool = True,
+    bc_method: str = "partitioned",
 ) -> jnp.ndarray:
-    """Pure functional total strain energy `0.5 * f^T u`."""
-    u = fe_solve(mesh, params, which_solver=which_solver, enforce_scipy_sparse=enforce_scipy_sparse)
-    return 0.5 * jnp.dot(params.nodal_loads, u)
+    """Pure functional elastic strain energy `0.5 * u^T K u`."""
+    u = fe_solve(
+        mesh,
+        params,
+        which_solver=which_solver,
+        enforce_scipy_sparse=enforce_scipy_sparse,
+        bc_method=bc_method,
+    )
+    k_bcoo = assemble_k(mesh, params)
+    return 0.5 * jnp.dot(u, assemblemodel.sparse_matvec(k_bcoo, u))

@@ -64,13 +64,15 @@ class ElementParameter():
         The element tag.
     
     ele_type: int
-        'BeamCol':0
-        'Quad':1
+        'BeamCol': 0
+        'Quad': 1
+        'Truss': 2
     
     prop_type: int
         Which element property is the parameter.
+        For BeamCol: int from 0 to 5 (E, G, Iy, Iz, J, A)
         For Quad: int from 0 to 4 (t, E, nu, kx_mod, ky_mod)
-        For Beamcol: int from 0 to 5 (E, G, Iy, Iz, J, A)
+        For Truss: int from 0 to 1 (E, A)
 
     upper_bound: float
         Upper bound of this parameter
@@ -112,9 +114,9 @@ class SSO_model():
         self.ele_types = [] #list containing the types of element
         self.eleparameters_props = [] #list: identifiers for which property of the element is the parameter
 
-        
         self.objective = None #objective function
         self.objective_args = None # auxiliary arguments for the objective function (user defined) 
+        self._objective_kind = None
     #----------------------------------
     # Node parameters
     #----------------------------------
@@ -150,11 +152,13 @@ class SSO_model():
         '''
         self.model.model_ready()#make model ready
 
-        props  = (self.model.prop_beamcols,self.model.prop_quads) #Element properties
-        eleparameters_list = [props[i][j,k] for (i,j,k) in zip(self.ele_types,self.eleparameters_tags,self.eleparameters_props)] #List comprehension getting the values
+        props  = (self.model.prop_beamcols, self.model.prop_quads, self.model.prop_trusses) #Element properties
+        eleparameters_list = [props[i][j,k] for (i,j,k) in zip(self.ele_types,self.eleparameters_tags,self.eleparameters_props)]
         self.eleparameters_values = jnp.array(eleparameters_list,dtype=float)
-        self.parameters_bc = jnp.where(jnp.array(self.ele_types, dtype=jnp.int32)==0)[0] #Indices for beamcols
-        self.parameters_quads = jnp.where(jnp.array(self.ele_types, dtype=jnp.int32)==1)[0] #Indices for quads
+        ele_types_arr = jnp.array(self.ele_types, dtype=jnp.int32)
+        self.parameters_bc = jnp.where(ele_types_arr == 0)[0] #Indices for beamcols
+        self.parameters_quads = jnp.where(ele_types_arr == 1)[0] #Indices for quads
+        self.parameters_trusses = jnp.where(ele_types_arr == 2)[0] #Indices for trusses
 
     def initialize_parameters_values(self):
         '''
@@ -167,6 +171,7 @@ class SSO_model():
         self.n_ele_params = len(self.eleparameters_tags) #number of element parameters
         self.n_bc_params = self.parameters_bc.shape[0] #number of element parameters (beamcols)
         self.n_quad_params = self.parameters_quads.shape[0] #number of element parameters (quads)
+        self.n_truss_params = self.parameters_trusses.shape[0] #number of element parameters (trusses)
         self.parameter_values = jnp.concatenate((self.nodeparameters_values,self.eleparameters_values))
 
 
@@ -202,12 +207,15 @@ class SSO_model():
 
         bc_prop_names = ("E", "G", "Iy", "Iz", "J", "A")
         quad_prop_names = ("t", "E", "nu", "kx_mod", "ky_mod")
+        truss_prop_names = ("E", "A")
         ele_vals = np.asarray(self.parameter_values[self.n_node_params:], dtype=float)
         for etype, etag, eprop, val in zip(self.ele_types, self.eleparameters_tags, self.eleparameters_props, ele_vals):
             if etype == 0:
                 setattr(self.model.beamcols[etag], bc_prop_names[eprop], float(val))
             elif etype == 1:
                 setattr(self.model.quads[etag], quad_prop_names[eprop], float(val))
+            elif etype == 2:
+                setattr(self.model.trusses[etag], truss_prop_names[eprop], float(val))
 
         self.model.model_ready()
         
@@ -225,7 +233,7 @@ class SSO_model():
 
     def ele_params_props(self,eleparameter_values):
         '''
-        Helper function that takes element parameters and outputs the new properties
+        Helper function that takes element parameters and outputs updated (prop_beamcols, prop_quads, prop_trusses).
         '''
         prop_beamcols = self.model.prop_beamcols
         if self.n_bc_params > 0:
@@ -241,62 +249,136 @@ class SSO_model():
             qd_props = jnp.asarray(self.eleparameters_props, dtype=jnp.int32)[ele_quads]
             prop_quads = prop_quads.at[qd_tags, qd_props].set(eleparameter_values[ele_quads])
 
-        return prop_beamcols, prop_quads
+        prop_trusses = self.model.prop_trusses
+        if self.n_truss_params > 0:
+            ele_trusses = self.parameters_trusses
+            tr_tags = jnp.asarray(self.eleparameters_tags, dtype=jnp.int32)[ele_trusses]
+            tr_props = jnp.asarray(self.eleparameters_props, dtype=jnp.int32)[ele_trusses]
+            prop_trusses = prop_trusses.at[tr_tags, tr_props].set(eleparameter_values[ele_trusses])
 
-    @partial(jit,static_argnums=(0,2,3)) 
-    def params_u(self,parameter_values,which_solver,enforce_scipy_sparse):
+        return prop_beamcols, prop_quads, prop_trusses
+
+    def _unpack_design_state(self, parameter_values):
+        if self.n_node_params > 0:
+            node_crds = self.node_params_crds(parameter_values[:self.n_node_params])
+        else:
+            node_crds = self.model.crds
+
+        if self.n_ele_params > 0:
+            prop_beamcols, prop_quads, prop_trusses = self.ele_params_props(parameter_values[self.n_node_params:])
+        else:
+            prop_beamcols, prop_quads, prop_trusses = (
+                self.model.prop_beamcols,
+                self.model.prop_quads,
+                self.model.prop_trusses,
+            )
+        return node_crds, prop_beamcols, prop_quads, prop_trusses
+
+    def _assemble_k_and_loads(self, node_crds, prop_beamcols, prop_quads, prop_trusses):
+        K_bcoo = assemblemodel.K_func(
+            node_crds,
+            self.model.ndof,
+            self.model.n_beamcol,
+            self.model.cnct_beamcols,
+            prop_beamcols,
+            self.model.n_quad,
+            self.model.cnct_quads,
+            prop_quads,
+            n_truss=self.model.n_truss,
+            cnct_trusses=self.model.cnct_trusses,
+            prop_trusses=prop_trusses,
+        )
+        loads = assemblemodel.total_loads_func(
+            node_crds,
+            self.model.ndof,
+            self.model.nodal_loads,
+            n_beamcol=self.model.n_beamcol,
+            cnct_beamcols=self.model.cnct_beamcols,
+            prop_beamcols=prop_beamcols,
+            rho_beamcols=self.model.rho_beamcols,
+            n_quad=self.model.n_quad,
+            cnct_quads=self.model.cnct_quads,
+            prop_quads=prop_quads,
+            rho_quads=self.model.rho_quads,
+            quad_pressures=self.model.quad_pressures,
+            n_truss=self.model.n_truss,
+            cnct_trusses=self.model.cnct_trusses,
+            prop_trusses=prop_trusses,
+            rho_trusses=self.model.rho_trusses,
+            gravity_vec=self.model.gravity_vec,
+        )
+        return K_bcoo, loads
+
+    @partial(jit, static_argnums=(0, 2, 3, 4))
+    def params_u(self, parameter_values, which_solver='sparse', enforce_scipy_sparse=True, bc_method='partitioned'):
         '''
         Helper function that takes parameter values and outputs displacement vector.
         '''
-        #Parameters to Stiffness Matrix
-        if self.n_node_params>0:
-            nodeparameter_values = parameter_values[:self.n_node_params]
-            node_crds = self.node_params_crds(nodeparameter_values) #Node parameters
-        else:
-            node_crds = self.model.crds 
-        
-        if self.n_ele_params>0:
-            eleparameter_values = parameter_values[self.n_node_params:]
-            prop_beamcols,prop_quads = self.ele_params_props(eleparameter_values) #Element parameters
-        else:
-            prop_beamcols,prop_quads = (self.model.prop_beamcols,self.model.prop_quads)
+        node_crds, prop_beamcols, prop_quads, prop_trusses = self._unpack_design_state(parameter_values)
+        K_bcoo, loads = self._assemble_k_and_loads(node_crds, prop_beamcols, prop_quads, prop_trusses)
+        solver_fea = self.model.select_solver(which_solver, enforce_scipy_sparse, bc_method=bc_method)
 
-        #Assemble the Stiffness Matrix
-        K_aug = assemblemodel.K_aug_func(node_crds,self.model.ndof,self.model.known_id,self.model.n_beamcol,self.model.cnct_beamcols,prop_beamcols,
-                self.model.n_quad,self.model.cnct_quads,prop_quads) #Augmented stiffness matrix
-        f_aug = assemblemodel.f_aug_func(self.model.nodal_loads,self.model.known_id) #Augmented loading vector
-        
-        solver_fea =self.model.select_solver(which_solver,enforce_scipy_sparse) #Select solver
-        u = solver_fea(K_aug,f_aug)[:self.model.ndof]      
-        return u
+        if bc_method == 'partitioned':
+            K_uu, b_free = assemblemodel.partition_system(
+                K_bcoo,
+                loads,
+                self.model.unknown_id,
+                self.model.known_id,
+                self.model.dof_to_free,
+                u_known=self.model.u_known,
+            )
+            u_free = solver_fea(K_uu, b_free)
+            return assemblemodel.reconstruct_u(
+                u_free,
+                self.model.ndof,
+                self.model.unknown_id,
+                self.model.known_id,
+                u_known=self.model.u_known,
+            )
+        else:
+            K_aug = assemblemodel.K_aug_func(
+                node_crds,
+                self.model.ndof,
+                self.model.known_id,
+                self.model.n_beamcol,
+                self.model.cnct_beamcols,
+                prop_beamcols,
+                self.model.n_quad,
+                self.model.cnct_quads,
+                prop_quads,
+                n_truss=self.model.n_truss,
+                cnct_trusses=self.model.cnct_trusses,
+                prop_trusses=prop_trusses,
+            )
+            f_aug = assemblemodel.f_aug_func(loads, self.model.known_id, u_known=self.model.u_known, K_bcoo=K_bcoo)
+            return solver_fea(K_aug, f_aug)[:self.model.ndof]
 
-    @partial(jit,static_argnums=(0,2,3))
-    def node_params_u(self,nodeparameter_values,which_solver,enforce_scipy_sparse):
+    @partial(jit, static_argnums=(0, 2, 3, 4))
+    def node_params_u(self, nodeparameter_values, which_solver='sparse', enforce_scipy_sparse=True, bc_method='partitioned'):
         '''
         Helper function that takes node parameter values and outputs displacement vector.
         '''
         parameter_values = jnp.concatenate((nodeparameter_values, self.eleparameters_values))
-        return self.params_u(parameter_values, which_solver, enforce_scipy_sparse)
+        return self.params_u(parameter_values, which_solver, enforce_scipy_sparse, bc_method=bc_method)
 
-    @partial(jit,static_argnums=(0,2,3)) 
-    def params_c(self,parameter_values,which_solver,enforce_scipy_sparse):
+    @partial(jit, static_argnums=(0, 2, 3, 4))
+    def params_c(self, parameter_values, which_solver='sparse', enforce_scipy_sparse=True, bc_method='partitioned'):
         '''
-        Helper function that takes parameter values and outputs strain energy.
+        Helper function that takes parameter values and outputs elastic strain energy `0.5 * u^T K(theta) u`
+        (which equals `0.5 * f(theta)^T u(theta)` when support settlements `u_known` are zero).
         '''
+        node_crds, prop_beamcols, prop_quads, prop_trusses = self._unpack_design_state(parameter_values)
+        K_bcoo, _ = self._assemble_k_and_loads(node_crds, prop_beamcols, prop_quads, prop_trusses)
+        u = self.params_u(parameter_values, which_solver, enforce_scipy_sparse, bc_method=bc_method)
+        return 0.5 * jnp.dot(u, assemblemodel.sparse_matvec(K_bcoo, u))
 
-        f_aug = assemblemodel.f_aug_func(self.model.nodal_loads,self.model.known_id) #Augmented loading vector
-        u = self.params_u(parameter_values,which_solver,enforce_scipy_sparse)     
-        return 0.5*f_aug[:self.model.ndof]@u
-
-    @partial(jit,static_argnums=(0,2,3)) 
-    def node_params_c(self,nodeparameter_values,which_solver,enforce_scipy_sparse):
+    @partial(jit, static_argnums=(0, 2, 3, 4))
+    def node_params_c(self, nodeparameter_values, which_solver='sparse', enforce_scipy_sparse=True, bc_method='partitioned'):
         '''
-        Helper function that takes node parameters and outputs the strain energy
+        Helper function that takes node parameters and outputs the strain energy.
         '''
-        f_aug = assemblemodel.f_aug_func(self.model.nodal_loads,self.model.known_id) #Augmented loading vector
-        u = self.node_params_u(nodeparameter_values,which_solver,enforce_scipy_sparse)
-        
-        return 0.5*f_aug[:self.model.ndof]@u
+        parameter_values = jnp.concatenate((nodeparameter_values, self.eleparameters_values))
+        return self.params_c(parameter_values, which_solver, enforce_scipy_sparse, bc_method=bc_method)
     
     #-------------------------------------------------------------------------
     #Some methods: define objective function
@@ -306,33 +388,19 @@ class SSO_model():
         '''
         Set objective function for sso_model.
         A callable f(sso_model,u,*args).
-
-        We offer the following:
-        1. total strain energy
-        
-        User can also define their own objective function as a callable.
-
-        Parameters:
-            objective: str
-                'strain energy': the total strain energy as the objective
-                'user': user defined function as the objective function
-            
-            func: none|callable
-                if objective = 'user', func is a callable function f(sso_model,u,*args) that returns a scalar-valued objecitve.
-            
-            func_args: None|Tuple
-                optional arguments that will be passed to func
         '''
         if objective == 'strain energy':
-            def SE(sso_model,u):
-                f_aug = assemblemodel.f_aug_func(sso_model.model.nodal_loads,sso_model.model.known_id) #Augmented loading vector
-                return 0.5*f_aug[:sso_model.model.ndof]@u
+            def SE(sso_model, u):
+                loads = assemblemodel.model_total_loads(sso_model.model)
+                return 0.5 * loads @ u
             self.objective = SE
             self.objective_args = None
+            self._objective_kind = 'strain energy'
 
         elif objective == 'user':
             self.objective = func
             self.objective_args = func_args
+            self._objective_kind = 'user'
         else:
             raise ValueError(f"Unknown objective '{objective}'. Expected 'strain energy' or 'user'.")
     
@@ -341,30 +409,33 @@ class SSO_model():
     #Some methods: from parameters to the objective
     #-------------------------------------------------------------------------
 
-    def helper_params_to_objective(self,parameter_values,which_solver,enforce_scipy_sparse):
+    def helper_params_to_objective(self, parameter_values, which_solver='sparse', enforce_scipy_sparse=True, bc_method='partitioned'):
         '''
         From parameters to the objective.
         '''
-        u = self.params_u(parameter_values,which_solver,enforce_scipy_sparse)
-        if self.objective_args is None:
-            return self.objective(self,u)
-        else:
-            return self.objective(self,u,*self.objective_args)
+        if self._objective_kind == 'strain energy':
+            return self.params_c(parameter_values, which_solver, enforce_scipy_sparse, bc_method=bc_method)
 
-    def params_to_objective(self,which_solver='sparse',enforce_scipy_sparse=True):
+        u = self.params_u(parameter_values, which_solver, enforce_scipy_sparse, bc_method=bc_method)
+        if self.objective_args is None:
+            return self.objective(self, u)
+        else:
+            return self.objective(self, u, *self.objective_args)
+
+    def params_to_objective(self, which_solver='sparse', enforce_scipy_sparse=True, bc_method='partitioned'):
         '''
         Calculate the objective based on parameters
         '''
-        return self.helper_params_to_objective(self.parameter_values,which_solver,enforce_scipy_sparse)
+        return self.helper_params_to_objective(self.parameter_values, which_solver, enforce_scipy_sparse, bc_method=bc_method)
 
-    def grad_params(self,which_solver='sparse',enforce_scipy_sparse=True):
+    def grad_params(self, which_solver='sparse', enforce_scipy_sparse=True, bc_method='partitioned'):
         '''
         Calculate the gradient of the objective wrt to parameters
         '''       
-        return grad(self.helper_params_to_objective,argnums=(0))(self.parameter_values,which_solver,enforce_scipy_sparse)
+        return grad(self.helper_params_to_objective, argnums=(0))(self.parameter_values, which_solver, enforce_scipy_sparse, bc_method)
 
-    def value_grad_params(self,which_solver='sparse',enforce_scipy_sparse=True):
+    def value_grad_params(self, which_solver='sparse', enforce_scipy_sparse=True, bc_method='partitioned'):
         '''
         Calculate the value and the gradient of the objective wrt to parameters
         '''        
-        return value_and_grad(self.helper_params_to_objective,argnums=(0))(self.parameter_values,which_solver,enforce_scipy_sparse)
+        return value_and_grad(self.helper_params_to_objective, argnums=(0))(self.parameter_values, which_solver, enforce_scipy_sparse, bc_method)

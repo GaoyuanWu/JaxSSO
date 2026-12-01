@@ -44,11 +44,13 @@ class Model():
 
         self.nodes = {} #dictionary for the nodes: key is nodeTag, value is a list of [nodes_x,nodes_y,nodes_z]
         self.beamcols = {}    # dictionary for the beamcols: key is eleTag, value is a BeamCol object
-        #self.trusses = {}    # Trusses in the system, TODO: NOT YET IMPLEMENTED
+        self.trusses = {}     # dictionary for the 3D trusses: key is eleTag, value is a Truss object
         self.quads = {} # dictionary for the MITC-4 quad shell elements: key is eleTag, value is a Quad object
-        #self.elements = {} #including all the elements, TODO
         self.known_indices = [] #Storing the indices of the known dofs
+        self.prescribed_dofs = {} # optional non-zero prescribed displacements {global_dof: value}
         self.f = {} #nodal loads
+        self.gravity = None # optional global gravity acceleration vector [gx, gy, gz]
+        self.quad_surface_pressures = {} # optional normal surface pressures {quad_eleTag: pressure}
         self.u = None # FE results
         self._is_ready = False
 
@@ -94,98 +96,58 @@ class Model():
             print("Node {} does not exist in the model".format(nodeTag))
 
     def add_beamcol(self, eleTag:int, i_nodeTag:int, j_nodeTag:int, E:float, G:float,
-                     Iy:float, Iz:float, J:float, A:float):
+                     Iy:float, Iz:float, J:float, A:float, rho:float=0.0):
         '''
         Adding/updating a beam-column element to the model
-        
-        Inputs
-        ----------
-        eleTag : int
-            Index of this element
-
-        i_nodeTag : int
-            The tag of the i-node (start node).
-
-        j_nodeTags : int
-            The tag of the j-node (end node).
-
-        E: float
-            Young's modulus
-
-        G: float
-            Shear modulus
-
-        Iy,Iz: float
-            Moment of inertia about local y and local z axis
-
-        J: float
-            Torsional moment of inertia of cross section
-
-        A: float
-            Area of cross section
         '''
-        #Create/update a beam-column and save it to the dictionary
-        new_beamcol = BeamCol(eleTag, i_nodeTag, j_nodeTag, E, G, Iy, Iz, J, A)
+        new_beamcol = BeamCol(eleTag, i_nodeTag, j_nodeTag, E, G, Iy, Iz, J, A, rho=rho)
         self.beamcols[int(eleTag)] = new_beamcol
         self._is_ready = False
 
-    def add_truss(self, eleTag:int, i_nodeTag:int, j_nodeTag:int, E:float, A:float):
+    def add_truss(self, eleTag:int, i_nodeTag:int, j_nodeTag:int, E:float, A:float, rho:float=0.0):
         '''
-        Adding/updating a truss element to the model
+        Adding/updating a 3D truss element to the model
         
         Inputs
         ----------
         eleTag : int
             Index of this element
-
-        i_nodeTag : int
-            The tag of the i-node (start node).
-
-        j_nodeTags : int
-            The tag of the j-node (end node).
-
-        E: float
+        i_nodeTag, j_nodeTag : int
+            Start and end node tags
+        E : float
             Young's modulus
-
-        A: float
-            Area of cross section
+        A : float
+            Cross-sectional area
+        rho : float, optional
+            Material mass density (default 0.0)
         '''
-        pass
-    
-    def add_quad(self, eleTag:int, i_nodeTag:int, j_nodeTag:int, m_nodeTag:int, n_nodeTag:int, 
-                t:float, E:float, nu:float, kx_mod=1.0, ky_mod=1.0):
-        '''
-        Adding/updating a quad shell element to the model
-        
-        Inputs
-        ----------
-        eleTag : int
-            Index of this element
-
-        i_nodeTag,j_nodeTag,m_nodeTag,n_nodeTag : int
-            The tag of the node of the quad
-
-        t: float
-            Thickness of the quad
-
-        E: float
-            Young's modulus
-        
-        nu: float
-            Poisson's ratio
-        
-        kx_mod, ky_mod: float
-            Stiffness modification factor
-        '''
-        #Create/update a quad shell element and save it to the dictionary
-        new_quad = Quad(eleTag, i_nodeTag, j_nodeTag, m_nodeTag, n_nodeTag, 
-                t, E, nu, kx_mod, ky_mod)
-        self.quads[int(eleTag)] = new_quad
+        new_truss = Truss(eleTag, i_nodeTag, j_nodeTag, E, A, rho=rho)
+        self.trusses[int(eleTag)] = new_truss
         self._is_ready = False
     
-    def add_support(self,nodeTag,active_supports=[1,1,1,1,1,1]):
+    def add_quad(self, eleTag:int, i_nodeTag:int, j_nodeTag:int, m_nodeTag:int, n_nodeTag:int, 
+                t:float, E:float, nu:float, kx_mod=1.0, ky_mod=1.0, rho:float=0.0):
         '''
-        Adding nodal support in the model.
+        Adding/updating a quad shell element to the model
+        '''
+        new_quad = Quad(eleTag, i_nodeTag, j_nodeTag, m_nodeTag, n_nodeTag, 
+                t, E, nu, kx_mod, ky_mod, rho=rho)
+        self.quads[int(eleTag)] = new_quad
+        self._is_ready = False
+
+    def set_gravity(self, gravity_vec=(0.0, 0.0, -9.81)):
+        """Set the global gravity acceleration vector `[gx, gy, gz]` for element self-weight."""
+        self.gravity = None if gravity_vec is None else [float(gravity_vec[0]), float(gravity_vec[1]), float(gravity_vec[2])]
+        self._is_ready = False
+
+    def add_quad_pressure(self, eleTag:int, pressure:float):
+        """Apply a normal surface pressure to a Quad element (positive along local +z normal)."""
+        self.quad_surface_pressures[int(eleTag)] = float(pressure)
+        self._is_ready = False
+    
+    def add_support(self, nodeTag, active_supports=[1,1,1,1,1,1], values=None):
+        '''
+        Adding nodal support in the model (with optional prescribed displacements `values`).
         
         Parameters
         -----
@@ -193,27 +155,25 @@ class Model():
             The index of the node.
         
         active_supports: list, 1darray
-            Whether the support for [X,Y,Z,RX,RY,RZ] is active.
-            1 is active, 0 is deactivated.
-            Default is fixed.
+            Whether the support for [X,Y,Z,RX,RY,RZ] is active (1 active, 0 free).
+
+        values: optional sequence of 6 floats
+            Prescribed displacements `[ux, uy, uz, rx, ry, rz]` at active support DOFs.
+            Defaults to homogeneous zero supports when `None`.
         '''
         dofs = int(nodeTag) * 6 + np.arange(6, dtype=np.int32)
-        active_supports = np.asarray(active_supports, dtype=np.int32) #convert to standard np.array
-        where_active = np.argwhere(active_supports==1).ravel() #which dofs are active
-        self.known_indices.extend(dofs[where_active].tolist()) #append to the global list
+        active_arr = np.asarray(active_supports, dtype=np.int32)
+        where_active = np.argwhere(active_arr == 1).ravel()
+        self.known_indices.extend(dofs[where_active].tolist())
+        if values is not None:
+            vals_arr = np.asarray(values, dtype=float)
+            for k in where_active:
+                self.prescribed_dofs[int(dofs[k])] = float(vals_arr[k])
         self._is_ready = False
 
     def add_nodal_load(self,nodeTag,nodal_load=[0.0,0.0,0.0,0.0,0.0,0.0]):
         '''
         Adding a nodal load to a node.
-
-        Parameters
-        -----
-        nodeTag: int
-            The index of the node.
-        
-        nodal_load: list
-            The applied nodal load in the order of [fx,fy,fz,mx,my,mz]
         '''
         self.f[int(nodeTag)] = nodal_load
         self._is_ready = False
@@ -227,28 +187,49 @@ class Model():
         '''
         Update attributes of the model, such as node_crds, loads, etc. Essential before conducting FEA or optimization.
         '''
-                
+        #Dof
+        self.ndof = self.get_dofs()
+
         #Nodal coordinates
         self.crds = self.get_node_crds() 
         
         #Nodal loads
-        self.nodal_loads = jnp.array(self.get_loads()) #jnp.conversion needed
+        self.nodal_loads = jnp.array(self.get_loads())
 
-        #Boundary condition ids
-        self.known_id,self.unknown_id = self.get_boundary_ids()
+        #Boundary condition ids (auto-locks [rx, ry, rz] on pure-truss nodes)
+        self.known_id, self.unknown_id = self.get_boundary_ids()
+        self.dof_to_free = np.full(self.ndof, -1, dtype=np.int32)
+        self.dof_to_free[self.unknown_id] = np.arange(len(self.unknown_id), dtype=np.int32)
 
-        #Dof
-        self.ndof = self.get_dofs()
+        if self.prescribed_dofs and any(v != 0.0 for v in self.prescribed_dofs.values()):
+            self.u_known = jnp.array(
+                [self.prescribed_dofs.get(int(d), 0.0) for d in self.known_id],
+                dtype=float,
+            )
+        else:
+            self.u_known = None
                 
         #Beamcols
         self.n_beamcol = len(self.beamcols)
         self.cnct_beamcols = self.get_cnct_beamcols()
         self.prop_beamcols = jnp.array(self.get_beamcols_cross_prop())
+        self.rho_beamcols = self.get_beamcols_rho()
+
+        #Trusses
+        self.n_truss = len(self.trusses)
+        self.cnct_trusses = self.get_cnct_trusses()
+        self.prop_trusses = jnp.array(self.get_trusses_cross_prop())
+        self.rho_trusses = self.get_trusses_rho()
 
         #Quads
         self.n_quad = len(self.quads)
         self.cnct_quads = self.get_cnct_quads()
-        self.prop_quads = jnp.array(self.get_quads_cross_prop())        
+        self.prop_quads = jnp.array(self.get_quads_cross_prop())
+        self.rho_quads = self.get_quads_rho()
+        self.quad_pressures = self.get_quads_pressure()
+
+        #Gravity
+        self.gravity_vec = None if self.gravity is None else jnp.asarray(self.gravity, dtype=float)
         self._is_ready = True
 
     def get_node_crds(self):
@@ -263,8 +244,7 @@ class Model():
     
     def get_loads(self):
         '''
-        Get the load vector in 1D.
-        Return a 1D array of shape (n_node*6)
+        Get the point nodal load vector in 1D of shape (n_node*6).
         '''
         dof = self.get_dofs()
         load = np.zeros(dof, dtype=float)
@@ -275,17 +255,30 @@ class Model():
 
     def get_boundary_ids(self):
         '''
-        Return the indices of unknown and known dof-displacement based on the boundary conditions.
-        
-        Returns
-        ------
-        known_indices: ndarray 
-            indices of displacement that are known. 
-        
-        unknown_indices: ndarray
-            indices of unknown displacement
+        Return `(known_id, unknown_id)` DOF indices.
+        Automatically restrains zero-stiffness rotational DOFs `[rx, ry, rz]` ONLY on nodes
+        connected exclusively to `Truss` elements (leaving shared `BeamCol`/`Quad` nodes free to rotate).
         '''
-        known_id = np.unique(np.asarray(self.known_indices, dtype=np.int32).ravel())
+        auto_locked_rot = []
+        if self.trusses:
+            bending_nodes = set()
+            for bc in self.beamcols.values():
+                bending_nodes.add(int(bc.i_nodeTag))
+                bending_nodes.add(int(bc.j_nodeTag))
+            for qd in self.quads.values():
+                bending_nodes.update(
+                    (int(qd.i_nodeTag), int(qd.j_nodeTag), int(qd.m_nodeTag), int(qd.n_nodeTag))
+                )
+            truss_nodes = set()
+            for tr in self.trusses.values():
+                truss_nodes.add(int(tr.i_nodeTag))
+                truss_nodes.add(int(tr.j_nodeTag))
+            for pure_truss_nid in sorted(truss_nodes - bending_nodes):
+                base = pure_truss_nid * 6
+                auto_locked_rot.extend((base + 3, base + 4, base + 5))
+
+        combined_known = list(self.known_indices) + auto_locked_rot
+        known_id = np.unique(np.asarray(combined_known, dtype=np.int32).ravel())
         all_indices = np.arange(6 * len(self.nodes), dtype=np.int32)
         unknown_id = np.setdiff1d(all_indices, known_id, assume_unique=True)
         return known_id, unknown_id
@@ -298,18 +291,23 @@ class Model():
     
     def get_cnct_beamcols(self):
         '''
-        Get the connectivity matrix of beam-columns.
-        Return a 2D array of shape (n_beamcol,2)
+        Get the connectivity matrix of beam-columns of shape (n_beamcol,2).
         '''
         if not self.beamcols:
             return np.zeros((0, 2), dtype=np.int32)
         ordered = [self.beamcols[k] for k in sorted(self.beamcols.keys())]
         return np.array([[bc.i_nodeTag, bc.j_nodeTag] for bc in ordered], dtype=np.int32)
+
+    def get_cnct_trusses(self):
+        """Get the connectivity matrix of trusses of shape `(n_truss, 2)`."""
+        if not self.trusses:
+            return np.zeros((0, 2), dtype=np.int32)
+        ordered = [self.trusses[k] for k in sorted(self.trusses.keys())]
+        return np.array([[tr.i_nodeTag, tr.j_nodeTag] for tr in ordered], dtype=np.int32)
     
     def get_cnct_quads(self):
         '''
-        Get the connectivity matrix of quad elements.
-        Return a 2D array of shape (n_quad,4)
+        Get the connectivity matrix of quad elements of shape (n_quad,4).
         '''
         if not self.quads:
             return np.zeros((0, 4), dtype=np.int32)
@@ -318,67 +316,113 @@ class Model():
     
     def get_beamcols_cross_prop(self):
         '''
-        Get cross-sectional properties: E, G, Iy, Iz, J, A
-        Return a 2D array of shape (n_beamcol,6)
+        Get cross-sectional properties: E, G, Iy, Iz, J, A of shape (n_beamcol,6).
         '''
         if not self.beamcols:
             return np.zeros((0, 6), dtype=float)
         ordered = [self.beamcols[k] for k in sorted(self.beamcols.keys())]
         return np.array([[bc.E, bc.G, bc.Iy, bc.Iz, bc.J, bc.A] for bc in ordered], dtype=float)
+
+    def get_trusses_cross_prop(self):
+        """Get cross-sectional properties `E, A` of trusses of shape `(n_truss, 2)`."""
+        if not self.trusses:
+            return np.zeros((0, 2), dtype=float)
+        ordered = [self.trusses[k] for k in sorted(self.trusses.keys())]
+        return np.array([[tr.E, tr.A] for tr in ordered], dtype=float)
     
     def get_quads_cross_prop(self):
         '''
-        Get cross-sectional properties of quads: t, E, nu, kx_mod, ky_mod
-        Return a 2D array of shape (n_quad,5)
+        Get cross-sectional properties of quads: t, E, nu, kx_mod, ky_mod of shape (n_quad,5).
         '''
         if not self.quads:
             return np.zeros((0, 5), dtype=float)
         ordered = [self.quads[k] for k in sorted(self.quads.keys())]
         return np.array([[qd.t, qd.E, qd.nu, qd.kx_mod, qd.ky_mod] for qd in ordered], dtype=float)
-    
-    def select_solver(self,which_solver,enforce_scipy_sparse):
-        '''
-        Determine which solver to use
-        '''
-        if which_solver == 'dense':
-            return solver.jax_dense_solve
-        elif which_solver == 'sparse':
-            if enforce_scipy_sparse:
-                return solver.sci_sparse_solve
-            else:
-                if jax.default_backend() == 'gpu':
-                    return solver.jax_sparse_solve
-                else:
-                    print("Cannot use JAX's sparse solver on non-GPU backend; falling back to SciPy sparse solver")
-                    return solver.sci_sparse_solve
-        else:
-            raise ValueError(f"Unknown solver '{which_solver}'. Expected 'dense' or 'sparse'.")
 
-    def solve(self,which_solver='sparse',enforce_scipy_sparse = True):
+    def get_beamcols_rho(self):
+        if not self.beamcols:
+            return None
+        rhos = np.array([self.beamcols[k].rho for k in sorted(self.beamcols.keys())], dtype=float)
+        return jnp.asarray(rhos) if np.any(rhos != 0.0) else None
+
+    def get_trusses_rho(self):
+        if not self.trusses:
+            return None
+        rhos = np.array([self.trusses[k].rho for k in sorted(self.trusses.keys())], dtype=float)
+        return jnp.asarray(rhos) if np.any(rhos != 0.0) else None
+
+    def get_quads_rho(self):
+        if not self.quads:
+            return None
+        rhos = np.array([self.quads[k].rho for k in sorted(self.quads.keys())], dtype=float)
+        return jnp.asarray(rhos) if np.any(rhos != 0.0) else None
+
+    def get_quads_pressure(self):
+        if not self.quads or not self.quad_surface_pressures:
+            return None
+        sorted_keys = sorted(self.quads.keys())
+        press = np.array([self.quad_surface_pressures.get(k, 0.0) for k in sorted_keys], dtype=float)
+        return jnp.asarray(press) if np.any(press != 0.0) else None
+    
+    def select_solver(self, which_solver, enforce_scipy_sparse=True, bc_method='partitioned'):
         '''
-        Solve the linear system to obtain the displacement vector.
-        The solver depends on the devices being used:
-            Dense:
-                cpu & gpu: jax.numpy's dense solve
-            Sparse:
-                cpu: original scipy's spsolve
-                gpu: jax.experimental.sparse.linalg.spsolve
-        
+        Determine which linear solver callable to use.
+        '''
+        if bc_method == 'partitioned':
+            if which_solver == 'dense':
+                return solver.dense_partitioned_solve
+            elif which_solver == 'sparse':
+                return solver.sci_partitioned_solve
+            elif which_solver == 'cg':
+                return solver.cg_partitioned_solve
+            else:
+                raise ValueError(f"Unknown solver '{which_solver}'. Expected 'dense', 'sparse', or 'cg'.")
+        elif bc_method == 'augmented':
+            if which_solver == 'dense':
+                return solver.jax_dense_solve
+            elif which_solver == 'sparse':
+                if enforce_scipy_sparse or jax.default_backend() != 'gpu':
+                    return solver.sci_sparse_solve
+                return solver.jax_sparse_solve
+            else:
+                raise ValueError(f"Solver '{which_solver}' is not supported with bc_method='augmented'; use 'partitioned'.")
+        else:
+            raise ValueError(f"Unknown bc_method '{bc_method}'. Expected 'partitioned' or 'augmented'.")
+
+    def solve(self, which_solver='sparse', enforce_scipy_sparse=True, bc_method='partitioned'):
+        '''
+        Solve the linear FEA system to obtain the global displacement vector `self.u`.
+
         Parameters:
-            which_solver: str, either 'sparse' or 'dense'.
-            enforce_scipy_sparse: bool, True if using scipy's sparse solver no matter what device is being used
+            which_solver: str, 'sparse' (cached SuperLU), 'dense', or 'cg' (native JAX Conjugate Gradient).
+            enforce_scipy_sparse: bool, used when bc_method='augmented'.
+            bc_method: str, 'partitioned' (SPD free-DOF solve, default) or 'augmented' (Lagrange multipliers).
         '''
         if not self._is_ready:
             self.model_ready()
-        K_aug = assemblemodel.model_K_aug(self) #LHS
-        f_aug = assemblemodel.model_f_aug(self) #RHS
-        ndof = self.get_dofs() #number of dofs in the system
-        solver_fea = self.select_solver(which_solver,enforce_scipy_sparse)
-        self.u = solver_fea(K_aug,f_aug)[:ndof]
+
+        solver_fea = self.select_solver(which_solver, enforce_scipy_sparse, bc_method=bc_method)
+
+        if bc_method == 'partitioned':
+            K_bcoo = assemblemodel.model_K(self)
+            loads = assemblemodel.model_total_loads(self)
+            K_uu, b_free = assemblemodel.partition_system(
+                K_bcoo, loads, self.unknown_id, self.known_id, self.dof_to_free, u_known=self.u_known
+            )
+            u_free = solver_fea(K_uu, b_free)
+            self.u = assemblemodel.reconstruct_u(
+                u_free, self.ndof, self.unknown_id, self.known_id, u_known=self.u_known
+            )
+        else:
+            K_bcoo = assemblemodel.model_K(self)
+            K_aug = assemblemodel.model_K_aug(self)
+            f_aug = assemblemodel.model_f_aug(self, K_bcoo=K_bcoo)
+            self.u = solver_fea(K_aug, f_aug)[:self.ndof]
     
 
     def strain_energy(self):
         if self.u is not None:
-            return 0.5 * self.nodal_loads @ self.u
+            K_bcoo = assemblemodel.model_K(self)
+            return 0.5 * jnp.dot(self.u, assemblemodel.sparse_matvec(K_bcoo, self.u))
         else:
             print("Model has not been analyzed yet.")

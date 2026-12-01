@@ -6,7 +6,7 @@ import jax
 jax.config.update("jax_enable_x64", True)
 import numpy as np
 import jax.numpy as jnp
-from .element import BeamCol,Quad
+from .element import BeamCol, Quad, Truss
 from jax import vmap,jit,custom_jvp,jacfwd
 from jax.experimental import sparse
 from functools import partial
@@ -195,47 +195,219 @@ def f_aug(loads,ncons):
 
     return f_aug_dense
 
-def K_func(node_crds,ndof,n_beamcol,cnct_beamcols,prop_beamcols,n_quad,cnct_quads,prop_quads):
+def K_func(
+    node_crds,
+    ndof,
+    n_beamcol,
+    cnct_beamcols,
+    prop_beamcols,
+    n_quad,
+    cnct_quads,
+    prop_quads,
+    n_truss=0,
+    cnct_trusses=None,
+    prop_trusses=None,
+):
     '''
     Take all the parameters and return the stiffness matrix (not augmented)
     '''
 
     #Initial stiffness in bcoo format
-    data = jnp.array([0.])
+    data = jnp.array([0.], dtype=node_crds.dtype)
     indices = jnp.array([[0,0]],dtype='int32')
     K = sparse.BCOO((data,indices),shape=(ndof,ndof))
 
     #Go over different element types
     if n_beamcol>0:
         K = K + BeamCol.K_beamcol(node_crds,prop_beamcols,cnct_beamcols,ndof)
-        #K = K + K_beamcol_cus(node_crds,prop_beamcols,cnct_beamcols,ndof,n_beamcol), this is still TODO.
     if n_quad>0:
         K = K + Quad.K_quad(node_crds,prop_quads,cnct_quads,ndof)
+    if n_truss>0 and cnct_trusses is not None and prop_trusses is not None:
+        K = K + Truss.K_truss(node_crds,prop_trusses,cnct_trusses,ndof)
     
     return K
 
-def K_aug_func(node_crds,ndof,known_dofs,n_beamcol,cnct_beamcols,prop_beamcols,n_quad,cnct_quads,prop_quads):
+
+def K_aug_func(
+    node_crds,
+    ndof,
+    known_dofs,
+    n_beamcol,
+    cnct_beamcols,
+    prop_beamcols,
+    n_quad,
+    cnct_quads,
+    prop_quads,
+    n_truss=0,
+    cnct_trusses=None,
+    prop_trusses=None,
+):
     '''
     Take all the parameters and return the (augmented) stiffness matrix
     '''
 
     #Preparation
-    ncons = known_dofs.shape[0]#dofs of the system
+    ncons = known_dofs.shape[0]
     k_nse = n_beamcol*12*12 #Beamcols
     k_nse += n_quad*24*24 #Quads
+    k_nse += n_truss*6*6 #Trusses (translational DOFs)
     k_nse += 1 #initialization entry in model_K
 
     #Stiffness matrix
-    K_bcoo = K_func(node_crds,ndof,n_beamcol,cnct_beamcols,prop_beamcols,n_quad,cnct_quads,prop_quads) #original
+    K_bcoo = K_func(
+        node_crds,
+        ndof,
+        n_beamcol,
+        cnct_beamcols,
+        prop_beamcols,
+        n_quad,
+        cnct_quads,
+        prop_quads,
+        n_truss=n_truss,
+        cnct_trusses=cnct_trusses,
+        prop_trusses=prop_trusses,
+    )
     K_aug_res = K_aug(known_dofs,K_bcoo,ndof,ncons,k_nse) #augmented
     return K_aug_res
 
-def f_aug_func(loads,known_dofs):
+
+def f_aug_func(loads, known_dofs, u_known=None, K_bcoo=None):
     '''
     Take all the parameters and return the (augmented) loading vector
     '''
     ncons = known_dofs.shape[0]
-    return f_aug(loads,ncons)
+    if u_known is None:
+        return f_aug(loads, ncons)
+    scale = 1.0
+    if K_bcoo is not None:
+        mean_abs = jnp.mean(jnp.abs(K_bcoo.data))
+        scale = jax.lax.stop_gradient(jnp.where(mean_abs > 0.0, mean_abs, 1.0))
+    rhs_bc = scale * jnp.asarray(u_known, dtype=loads.dtype)
+    return jnp.concatenate((loads, rhs_bc))
+
+
+def sparse_matvec(K_bcoo: sparse.BCOO, x: jnp.ndarray) -> jnp.ndarray:
+    """Fast scatter-add matrix-vector product `K @ x` without requiring sorted/deduplicated BCOO indices."""
+    rows = K_bcoo.indices[:, 0]
+    cols = K_bcoo.indices[:, 1]
+    return jnp.zeros((K_bcoo.shape[0],), dtype=x.dtype).at[rows].add(K_bcoo.data * x[cols])
+
+
+def partition_system(
+    K_bcoo: sparse.BCOO,
+    loads: jnp.ndarray,
+    unknown_id: np.ndarray,
+    known_id: np.ndarray,
+    dof_to_free: np.ndarray,
+    u_known=None,
+):
+    """
+    Partition global system `K u = f` into free-DOF SPD system `K_uu u_u = f_u - K_uk u_k`.
+    Operates directly on sparse BCOO entries in O(nnz) time with static shapes for JAX jit/vmap.
+    """
+    ndof = K_bcoo.shape[0]
+    n_free = int(unknown_id.shape[0])
+
+    if n_free == 0:
+        empty_k = sparse.BCOO(
+            (jnp.zeros((0,), dtype=K_bcoo.data.dtype), jnp.zeros((0, 2), dtype=jnp.int32)),
+            shape=(0, 0),
+        )
+        return empty_k, jnp.zeros((0,), dtype=loads.dtype)
+
+    dof_map = jnp.asarray(dof_to_free, dtype=jnp.int32)
+    fr = dof_map[K_bcoo.indices[:, 0]]
+    fc = dof_map[K_bcoo.indices[:, 1]]
+    is_uu = (fr >= 0) & (fc >= 0)
+
+    data_uu = jnp.where(is_uu, K_bcoo.data, 0.0)
+    idx_uu = jnp.where(is_uu[:, None], jnp.stack([fr, fc], axis=1), 0)
+    K_uu = sparse.BCOO((data_uu, idx_uu), shape=(n_free, n_free))
+
+    if u_known is not None and known_id.shape[0] > 0:
+        u_bar = jnp.zeros((ndof,), dtype=loads.dtype).at[known_id].set(jnp.asarray(u_known, dtype=loads.dtype))
+        Ku_bar = sparse_matvec(K_bcoo, u_bar)
+        b_free = loads[unknown_id] - Ku_bar[unknown_id]
+    else:
+        b_free = loads[unknown_id]
+
+    return K_uu, b_free
+
+
+def reconstruct_u(
+    u_free: jnp.ndarray,
+    ndof: int,
+    unknown_id: np.ndarray,
+    known_id: np.ndarray,
+    u_known=None,
+) -> jnp.ndarray:
+    """Reassemble full displacement vector `u` of shape `(ndof,)` from free and prescribed DOFs."""
+    u = jnp.zeros((ndof,), dtype=u_free.dtype)
+    if unknown_id.shape[0] > 0:
+        u = u.at[unknown_id].set(u_free)
+    if u_known is not None and known_id.shape[0] > 0:
+        u = u.at[known_id].set(jnp.asarray(u_known, dtype=u_free.dtype))
+    return u
+
+
+def total_loads_func(
+    node_crds,
+    ndof: int,
+    nodal_loads: jnp.ndarray,
+    n_beamcol: int = 0,
+    cnct_beamcols=None,
+    prop_beamcols=None,
+    rho_beamcols=None,
+    n_quad: int = 0,
+    cnct_quads=None,
+    prop_quads=None,
+    rho_quads=None,
+    quad_pressures=None,
+    n_truss: int = 0,
+    cnct_trusses=None,
+    prop_trusses=None,
+    rho_trusses=None,
+    gravity_vec=None,
+) -> jnp.ndarray:
+    """
+    Assemble total differentiable external load vector:
+        f_total(crds, props) = nodal_loads + f_gravity(crds, props, rhos, g) + f_pressure(crds, pressures)
+    """
+    f_tot = jnp.asarray(nodal_loads, dtype=node_crds.dtype)
+    g_vec = (
+        jnp.zeros((3,), dtype=node_crds.dtype)
+        if gravity_vec is None
+        else jnp.asarray(gravity_vec, dtype=node_crds.dtype)
+    )
+
+    if n_beamcol > 0 and rho_beamcols is not None and gravity_vec is not None:
+        f_tot = f_tot + BeamCol.f_gravity_beamcol(
+            node_crds, prop_beamcols, jnp.asarray(rho_beamcols, dtype=node_crds.dtype), cnct_beamcols, ndof, g_vec
+        )
+
+    if n_truss > 0 and rho_trusses is not None and gravity_vec is not None:
+        f_tot = f_tot + Truss.f_gravity_truss(
+            node_crds, prop_trusses, jnp.asarray(rho_trusses, dtype=node_crds.dtype), cnct_trusses, ndof, g_vec
+        )
+
+    if n_quad > 0 and (
+        (rho_quads is not None and gravity_vec is not None) or quad_pressures is not None
+    ):
+        rhos_q = (
+            jnp.zeros((n_quad,), dtype=node_crds.dtype)
+            if rho_quads is None
+            else jnp.asarray(rho_quads, dtype=node_crds.dtype)
+        )
+        press_q = (
+            jnp.zeros((n_quad,), dtype=node_crds.dtype)
+            if quad_pressures is None
+            else jnp.asarray(quad_pressures, dtype=node_crds.dtype)
+        )
+        f_tot = f_tot + Quad.f_body_pressure_quad(
+            node_crds, prop_quads, rhos_q, press_q, cnct_quads, ndof, g_vec
+        )
+
+    return f_tot
 
 
 #---------------------------------------------------------------------
@@ -245,48 +417,71 @@ def f_aug_func(loads,known_dofs):
 def model_K(model):
     '''
     Given a model, return the global stiffness matrix (not augmented) in BCOO format.
-    
-    Parameters:
-    ----------
-    model:JAX_FEA's Model object
-
-    Returns:
-    K: jax.experimental.sparse.BCOO
-        Global stiffness matrix w/o applying boundary conditions
     '''
-    K = K_func(model.crds,model.ndof,model.n_beamcol,model.cnct_beamcols,model.prop_beamcols,
-            model.n_quad,model.cnct_quads,model.prop_quads)
+    return K_func(
+        model.crds,
+        model.ndof,
+        model.n_beamcol,
+        model.cnct_beamcols,
+        model.prop_beamcols,
+        model.n_quad,
+        model.cnct_quads,
+        model.prop_quads,
+        n_truss=getattr(model, "n_truss", 0),
+        cnct_trusses=getattr(model, "cnct_trusses", None),
+        prop_trusses=getattr(model, "prop_trusses", None),
+    )
 
-    return K 
+
+def model_total_loads(model):
+    """Given a prepared Model, return the total nodal + gravity + surface-pressure load vector."""
+    return total_loads_func(
+        model.crds,
+        model.ndof,
+        model.nodal_loads,
+        n_beamcol=model.n_beamcol,
+        cnct_beamcols=model.cnct_beamcols,
+        prop_beamcols=model.prop_beamcols,
+        rho_beamcols=getattr(model, "rho_beamcols", None),
+        n_quad=model.n_quad,
+        cnct_quads=model.cnct_quads,
+        prop_quads=model.prop_quads,
+        rho_quads=getattr(model, "rho_quads", None),
+        quad_pressures=getattr(model, "quad_pressures", None),
+        n_truss=getattr(model, "n_truss", 0),
+        cnct_trusses=getattr(model, "cnct_trusses", None),
+        prop_trusses=getattr(model, "prop_trusses", None),
+        rho_trusses=getattr(model, "rho_trusses", None),
+        gravity_vec=getattr(model, "gravity_vec", None),
+    )
 
 
 def model_K_aug(model):
     '''
     Given a model, return the global stiffness matrix (augmented) in BCOO format.
-    
-    Parameters:
-    ----------
-    model:JAX_FEA's Model object
-
-    Returns:
-    Augmented global stiffness matrix with bc in jax.experimental.sparse.BCOO
     '''
-    K_aug = K_aug_func(model.crds,model.ndof,model.known_id,model.n_beamcol,model.cnct_beamcols,model.prop_beamcols,
-            model.n_quad,model.cnct_quads,model.prop_quads)
+    return K_aug_func(
+        model.crds,
+        model.ndof,
+        model.known_id,
+        model.n_beamcol,
+        model.cnct_beamcols,
+        model.prop_beamcols,
+        model.n_quad,
+        model.cnct_quads,
+        model.prop_quads,
+        n_truss=getattr(model, "n_truss", 0),
+        cnct_trusses=getattr(model, "cnct_trusses", None),
+        prop_trusses=getattr(model, "prop_trusses", None),
+    )
 
-    return K_aug
 
-
-def model_f_aug(model):
+def model_f_aug(model, K_bcoo=None):
     '''
-    Given a model, return the global stiffness matrix (augmented) in BCOO format.
-    
-    Parameters:
-    ----------
-    model:JAX_FEA's Model object
-
-    Returns:
-    Augmented loading vector (RHS) in dense matrix
+    Given a model, return the augmented loading vector (RHS).
     '''
-    return f_aug_func(model.nodal_loads,model.known_id)
+    loads = model_total_loads(model)
+    u_known = getattr(model, "u_known", None)
+    return f_aug_func(loads, model.known_id, u_known=u_known, K_bcoo=K_bcoo)
+
 
