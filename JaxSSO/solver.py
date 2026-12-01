@@ -21,14 +21,12 @@ There are multiple choices for solving linear system Ax=b from Jax.
 CPU sparse solve may be faster than GPU. From Jax-FDM:https://github.com/arpastrana/jax_fdm/blob/main/src/jax_fdm/equilibrium/sparse.py
 
 '''
+import jax
+jax.config.update("jax_enable_x64", True)
 import numpy as np
- 
-
 import jax.numpy as jnp
 from jax import vmap,jit
 from jax.experimental import sparse
-import jax
-jax.config.update("jax_enable_x64", True)
 
 from functools import partial
 
@@ -59,7 +57,7 @@ def convert_BCOO_to_CSR(bcoo_matrix,nse,ndof_aug):
         return jnp.nonzero(arr==i,size=1)[0][0]
     
 
-    finding_arr = jnp.linspace(0,ndof_aug-1,ndof_aug,dtype='int32') #find the first occurence of [0,1,...,ndof-1] 
+    finding_arr = jnp.arange(ndof_aug,dtype=jnp.int32) #find the first occurence of [0,1,...,ndof-1] 
     indptr_incom = vmap(find_indptr_i,in_axes=(None,0))(row_indices_sorted,finding_arr)
     indptr = jnp.append(indptr_incom,nse)
     indptr = indptr.astype('int32')
@@ -121,7 +119,6 @@ def jax_sparse_solve(K_aug, f_aug):
         1darray of the discplacement vector corresponding to the dofs of the system, augmented.
     '''
     K_aug_bcsr = sparse.BCSR.from_bcoo(K_aug) #Convert to BCSR
-    #K_aug_csr = scipy_csr_matrix((K_aug_bcsr.data, K_aug_bcsr.indices, K_aug_bcsr.indptr),shape = K_aug_bcsr.shape) #Conversion error
     return sparse.linalg.spsolve(K_aug_bcsr.data,K_aug_bcsr.indices,K_aug_bcsr.indptr,f_aug)
 
 
@@ -176,9 +173,9 @@ jax_sparse_solve.defvjp(jax_sparse_solve_fwd, jax_sparse_solve_bwd) #Register vj
 @jax.custom_vjp
 def sci_sparse_solve(K_aug, f_aug):
     '''
-    Direct sparse solving of Ax=b using the experimental module of pure scipy.
+    Direct sparse solving of Ax=b using pure scipy.
     scipy.sparse.linalg.spsolve.
-    Support only CPU.
+    Support CPU (via host callback) and composes with vmap via sequential batching.
     Need to define custom 'vjp' to enable the auto-diff functionality.
 
     Parameters:
@@ -192,21 +189,24 @@ def sci_sparse_solve(K_aug, f_aug):
     u:
         1darray of the discplacement vector corresponding to the dofs of the system, augmented.
     '''
-    def callback(data, indices, indptr, row, col, _b):
-        _A = scipy_csr_matrix((data, indices, indptr),shape = (row,col))
-        return spsolve_scipy(_A, _b)
+    K_aug_nrow, K_aug_ncol = K_aug.shape
+
+    def callback(data, indices, indptr, _b):
+        _A = scipy_csr_matrix((np.asarray(data), np.asarray(indices), np.asarray(indptr)), shape=(K_aug_nrow, K_aug_ncol))
+        sol = spsolve_scipy(_A, np.asarray(_b))
+        return np.asarray(sol, dtype=np.asarray(_b).dtype)
 
     K_aug_bcsr = sparse.BCSR.from_bcoo(K_aug) #Convert to BCSR
-    K_aug_nrow = K_aug_bcsr.shape[0] #Number of rows
-    K_aug_ncol = K_aug_bcsr.shape[1] #Number of columns
-    u = jax.pure_callback(callback,  # callback function
-                           f_aug,  # return type
-                           K_aug_bcsr.data,#np.array(K_aug_bcsr.data), 
-                           K_aug_bcsr.indices,#np.array(K_aug_bcsr.indices,dtype='int32'),
-                           K_aug_bcsr.indptr,#np.array(K_aug_bcsr.indptr,dtype='int32'),
-                           K_aug_nrow,
-                           K_aug_ncol,
-                           f_aug)
+    result_shape = jax.ShapeDtypeStruct(f_aug.shape, f_aug.dtype)
+    u = jax.pure_callback(
+        callback,
+        result_shape,
+        K_aug_bcsr.data,
+        K_aug_bcsr.indices,
+        K_aug_bcsr.indptr,
+        f_aug,
+        vmap_method="sequential",
+    )
     return u
 
 def sci_sparse_solve_fwd(K_aug, f_aug):

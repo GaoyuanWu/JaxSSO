@@ -189,7 +189,7 @@ class Optimization():
             tolerence for constraints; default is zero
 
         """
-        if method == 'GD':
+        if self.method == 'GD':
             raise TypeError(" Gradient descent cannot deal with constraints, change \'method\'")
         else:
             self.if_eq_c = True 
@@ -221,9 +221,9 @@ class Optimization():
         def f(x,grad):
             res_1,res_2 = self.fun(x)
             if grad.size>0:
-                grad[:] = res_2
+                grad[:] = np.asarray(res_2, dtype=float)
 
-            return res_1
+            return float(res_1)
 
 
         return f
@@ -231,90 +231,52 @@ class Optimization():
     def Nlopt_eq_constraints(self):
         '''
         The equality constraints for Nlopt package. Single-valued.
-        
-        --------------------
-        Form required by Nlopt
-        --------------------
-        def f(x, grad):
-            if grad.size > 0:
-               ...set grad to gradient, in-place...
-               return ...value of f(x)...
-        --------------------
         '''
 
         #function for Nlopt
         def f(x,grad):
             if grad.size>0:
-                grad[:] = self.eq_grad_fc(x)
-            return self.eq_fc(x)
+                grad[:] = np.asarray(self.eq_grad_fc(x), dtype=float)
+            return float(np.squeeze(self.eq_fc(x)))
 
         return f
 
     def Nlopt_eq_mconstraints(self):
         '''
         The equality constraints for Nlopt package. Vector-valued.
-        
-        --------------------
-        Form required by Nlopt
-        --------------------
-        def f(x, grad):
-            if grad.size > 0:
-               ...set grad to gradient, in-place...
-               return ...value of f(x)...
-        --------------------
         '''
 
         #function for Nlopt
         def c(result,x,grad):
             if grad.size>0:
-                grad[:] = self.eq_grad_fc(x)
-                result[:] = self.eq_fc(x)
-            
+                grad[:] = np.asarray(self.eq_grad_fc(x), dtype=float)
+            result[:] = np.asarray(self.eq_fc(x), dtype=float)
 
         return c
 
     def Nlopt_in_constraints(self):
         '''
-        The inequality constraints for Nlopt package.Single value.
-        
-        --------------------
-        Form required by Nlopt
-        --------------------
-        def f(x, grad):
-            if grad.size > 0:
-               ...set grad to gradient, in-place...
-               return ...value of f(x)...
-        --------------------
+        The inequality constraints for Nlopt package. Single-valued.
         '''
 
         #function for Nlopt
         def f(x,grad):
             if grad.size>0:
-                grad[:] = self.ineq_grad_fc(x)
-            return self.ineq_fc(x)
+                grad[:] = np.asarray(self.ineq_grad_fc(x), dtype=float)
+            return float(np.squeeze(self.ineq_fc(x)))
 
         return f
 
     def Nlopt_in_mconstraints(self):
         '''
         The inequality constraints for Nlopt package. Vector-valued.
-        
-        --------------------
-        Form required by Nlopt
-        --------------------
-        def f(x, grad):
-            if grad.size > 0:
-               ...set grad to gradient, in-place...
-               return ...value of f(x)...
-        --------------------
         '''
 
         #function for Nlopt
         def c(result,x,grad):
             if grad.size>0:
-                grad[:] = self.ineq_grad_fc(x)
-                result[:] = self.ineq_fc(x)
-            
+                grad[:] = np.asarray(self.ineq_grad_fc(x), dtype=float)
+            result[:] = np.asarray(self.ineq_fc(x), dtype=float)
 
         return c
 
@@ -341,19 +303,20 @@ class Optimization():
         #Vanilla gradient descent with/without normalized gradients
         if self.method == 'GD':
             i = 0 #initial iteration number
-            current_x = x_ini #initial parameters
+            current_x = np.asarray(x_ini, dtype=float).copy() #initial parameters
             f_store = [] # store the functional value
             while i < self.maxiter:
                 obj,grad_obj = self.fun(current_x) #functional value and its gradient
-                f_store.append (obj) #store the functional value
-                normalized_grad = grad_obj #original gradient
+                f_store.append(float(obj)) #store the functional value
+                normalized_grad = np.asarray(grad_obj, dtype=float) #original gradient
                 if self.GD_norm == True:
-                    normalized_grad = normalized_grad/np.max(np.abs(normalized_grad)) #normalize the gradients
+                    max_grad = np.max(np.abs(normalized_grad))
+                    if max_grad > 0.0:
+                        normalized_grad = normalized_grad / max_grad #normalize the gradients
                 if i>=1:
                     if self.if_ftol_rel==True:
                         if abs((f_store[i-1] - f_store[i])/f_store[i-1]) <= self.ftol_rel:
                             print('Stopping criteria \'ftol_rel\' met, end of optimization')
-                            
                             break
                     if self.if_ftol_abs==True:
                         if abs(f_store[i-1] - f_store[i]) <= self.ftol_abs:
@@ -371,43 +334,50 @@ class Optimization():
             if i==self.maxiter:
                 print('Stopping criteria \'maxiter\' met, end of optimization')
 
-        #SLSQP, a SQP method
-        elif self.method == 'SLSQP':
-            opt = nlopt.opt(nlopt.LD_SLSQP,self.n_x) # opt objects
+        # NLopt gradient-based optimizers (SLSQP / MMA)
+        elif self.method in ('SLSQP', 'MMA'):
+            try:
+                import nlopt
+            except ImportError as exc:
+                raise ImportError("Install `nlopt` (`pip install nlopt`) to use method='{}'.".format(self.method)) from exc
+
+            alg = nlopt.LD_SLSQP if self.method == 'SLSQP' else nlopt.LD_MMA
+            opt = nlopt.opt(alg, self.n_x)
 
             #The objective function
-
-            opt.set_min_objective(self.Nlopt_objective()) #objective function
+            opt.set_min_objective(self.Nlopt_objective())
             
             #bounds
             if self.if_bounds == True:
-                opt.set_lower_bounds(self.lb)
-                opt.set_upper_bounds(self.ub)
+                opt.set_lower_bounds(np.asarray(self.lb, dtype=float))
+                opt.set_upper_bounds(np.asarray(self.ub, dtype=float))
 
             #equality constraints
             if self.if_eq_c == True:
-                if self.d_eq_c == 0:
-                    opt.add_equality_constraint(self.Nlopt_eq_constraints(),self.eq_tol)
+                if self.d_eq_c == 1:
+                    opt.add_equality_constraint(self.Nlopt_eq_constraints(), float(self.eq_tol))
                 else:
-                    opt.add_equality_mconstraint(self.Nlopt_eq_mconstraints(),self.eq_tol)
+                    opt.add_equality_mconstraint(self.Nlopt_eq_mconstraints(), np.asarray(self.eq_tol, dtype=float))
 
             #inequality constraints
             if self.if_ineq_c == True:
-                if self.d_ineq_c == 0:
-                    opt.add_inequality_constraint(self.Nlopt_in_constraints(),self.ineq_tol)
+                if self.d_ineq_c == 1:
+                    opt.add_inequality_constraint(self.Nlopt_in_constraints(), float(self.ineq_tol))
                 else:
-                    opt.add_inequality_mconstraint(self.Nlopt_in_mconstraints(),self.ineq_tol)
+                    opt.add_inequality_mconstraint(self.Nlopt_in_mconstraints(), np.asarray(self.ineq_tol, dtype=float))
 
             #stopping criteria
             if self.if_maxiter:
-                opt.set_maxeval(self.maxiter)
+                opt.set_maxeval(int(self.maxiter))
             if self.if_ftol_abs:
-                opt.set_ftol_abs(self.set_ftol_abs) 
+                opt.set_ftol_abs(float(self.ftol_abs)) 
             if self.if_ftol_rel:
-                opt.set_ftol_rel(self.set_ftol_rel)
+                opt.set_ftol_rel(float(self.ftol_rel))
 
             #perform optimization
-            x_fin = opt.optimize(x_ini)
+            x_fin = opt.optimize(np.asarray(x_ini, dtype=float))
+        else:
+            raise ValueError(f"Unknown optimization method '{self.method}'. Expected 'GD', 'SLSQP', or 'MMA'.")
 
         return x_fin
 

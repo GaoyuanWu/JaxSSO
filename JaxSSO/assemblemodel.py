@@ -2,13 +2,13 @@
 This modules take 'model' object as input and assemble the linear system Ax=b(Ku=f) for the solver to solve.
 '''
 #%%
+import jax
+jax.config.update("jax_enable_x64", True)
 import numpy as np
 import jax.numpy as jnp
 from .element import BeamCol,Quad
 from jax import vmap,jit,custom_jvp,jacfwd
 from jax.experimental import sparse
-import jax
-jax.config.update("jax_enable_x64", True)
 from functools import partial
 
 #%%
@@ -87,7 +87,7 @@ def K_beamcol_jvp_fwd(cnct,ndof,n_bc,primals,tangents):
     #Trnsforming all the other data into a BCOO matrix for Prop
     dK_prop = jnp.stack((dK_Es,dK_Gs,dK_Iys,dK_Izs,dK_Js,dK_As),axis=3) #shape of (n_beamcol,12,12,6),stack the data
     dK_prop = (dK_prop.reshape(-1,864)).reshape(-1,order='F') #data for BCOO
-    dprop_indices = vmap(BeamCol.dK_dprop_indices)(jnp.linspace(0,n_bc-1,n_bc,dtype='int32'),i_nodeTags,j_nodeTags) #shape(n_beamcol,864,4), the indices of where the contribution to K is from
+    dprop_indices = vmap(BeamCol.dK_dprop_indices)(jnp.arange(n_bc,dtype=jnp.int32),i_nodeTags,j_nodeTags) #shape(n_beamcol,864,4), the indices of where the contribution to K is from
     dprop_indices = dprop_indices.reshape(-1,4,order='F') #indices for BCOO
     
     dK_d_prop = sparse.BCOO((dK_prop,dprop_indices),shape=(ndof,ndof,n_bc,6)) #derivatives of K wrt element properties
@@ -147,12 +147,14 @@ def K_aug(known_dofs,K_BCOO,ndof,ncons,k_nse):
     zero_BCOO = sparse.BCOO((data,indices),shape=(ncons,ncons)) #zero entries
 
 
-    data_V = jnp.repeat(1.,ncons)
-    rows = jnp.linspace(0,ncons-1,ncons,dtype='int32')
-    indices_V = jnp.vstack([rows.T,known_dofs.T]).T 
-    V_bcoo = sparse.BCOO((data_V,indices_V),shape=(ncons,ndof)) #zero entries
+    mean_abs = jnp.mean(jnp.abs(K_BCOO.data))
+    bc_scale = jax.lax.stop_gradient(jnp.where(mean_abs > 0.0, mean_abs, 1.0))
+    data_V = jnp.repeat(bc_scale, ncons)
+    rows = jnp.arange(ncons,dtype=jnp.int32)
+    known_dofs_i32 = jnp.asarray(known_dofs, dtype=jnp.int32)
+    indices_V = jnp.vstack([rows.T,known_dofs_i32.T]).T 
+    V_bcoo = sparse.BCOO((data_V,indices_V),shape=(ncons,ndof)) #constraint entries
 
-    #V_bcoo.indices = V_bcoo.indices.astype(K_BCOO.indices.dtype) #Convert V_bcoo's indices' dtype to whatever K_BCOO is using. Otherwise there will be an error.
     K_aug_row_1 = sparse.bcoo_concatenate((K_BCOO,V_bcoo.T),dimension=1)
     K_aug_row_2 = sparse.bcoo_concatenate((V_bcoo,zero_BCOO),dimension=1)
     K_aug_BCOO = sparse.bcoo_concatenate((K_aug_row_1,K_aug_row_2),dimension=0)
@@ -189,7 +191,7 @@ def f_aug(loads,ncons):
         augmented RHS
     '''
     #Load vector @ unknown indices
-    f_aug_dense = jnp.concatenate((loads,np.zeros(ncons))) #augmented loading vector
+    f_aug_dense = jnp.concatenate((loads, jnp.zeros(ncons, dtype=loads.dtype))) #augmented loading vector
 
     return f_aug_dense
 
