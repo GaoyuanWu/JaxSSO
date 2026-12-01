@@ -3,13 +3,13 @@ A module that helps to build the model for FEA.
 Functions for: adding nodes, adding supports, adding loads, etc.
 '''
 #%%
+import jax
+jax.config.update("jax_enable_x64", True)
 import numpy as np
 import jax.numpy as jnp
 from .element import BeamCol,Truss,Quad
 from . import solver,assemblemodel
-import jax
 from jax.tree_util import register_pytree_node_class
-jax.config.update("jax_enable_x64", True)
 
 
 class Node():
@@ -43,17 +43,16 @@ class Model():
         """
 
         self.nodes = {} #dictionary for the nodes: key is nodeTag, value is a list of [nodes_x,nodes_y,nodes_z]
-        self.beamcols = {}    # dictionary for the beamcols: key is eleTag, value is a list of beamcol attributes
+        self.beamcols = {}    # dictionary for the beamcols: key is eleTag, value is a BeamCol object
         #self.trusses = {}    # Trusses in the system, TODO: NOT YET IMPLEMENTED
-        self.quads = {} # dictionary for the MITC-4 quad shell elements: key is eleTag, value is a list of beamcol attributes
+        self.quads = {} # dictionary for the MITC-4 quad shell elements: key is eleTag, value is a Quad object
         #self.elements = {} #including all the elements, TODO
         self.known_indices = [] #Storing the indices of the known dofs
         self.f = {} #nodal loads
         self.u = None # FE results
+        self._is_ready = False
 
-
-    
-    def add_node(self, nodeTag:int, X:int, Y:int, Z:int):
+    def add_node(self, nodeTag:int, X:float, Y:float, Z:float):
         '''
         Add a node to the model.
 
@@ -66,9 +65,10 @@ class Model():
             the coordinates of thie node
 
         '''
-        key = nodeTag #key
+        key = int(nodeTag) #key
         attr = [X,Y,Z] #attributes
         self.nodes[key] = attr # Add the new node/updating an existing node to model
+        self._is_ready = False
 
     def update_node(self, nodeTag:int, XYZ:int, value:float):
         '''
@@ -89,7 +89,8 @@ class Model():
         # Updating an existing node to model
         try:
             self.nodes[nodeTag][XYZ] = value
-        except:
+            self._is_ready = False
+        except KeyError:
             print("Node {} does not exist in the model".format(nodeTag))
 
     def add_beamcol(self, eleTag:int, i_nodeTag:int, j_nodeTag:int, E:float, G:float,
@@ -125,7 +126,8 @@ class Model():
         '''
         #Create/update a beam-column and save it to the dictionary
         new_beamcol = BeamCol(eleTag, i_nodeTag, j_nodeTag, E, G, Iy, Iz, J, A)
-        self.beamcols[eleTag] = new_beamcol
+        self.beamcols[int(eleTag)] = new_beamcol
+        self._is_ready = False
 
     def add_truss(self, eleTag:int, i_nodeTag:int, j_nodeTag:int, E:float, A:float):
         '''
@@ -175,10 +177,11 @@ class Model():
         kx_mod, ky_mod: float
             Stiffness modification factor
         '''
-        #Create/update a beam-column and save it to the dictionary
+        #Create/update a quad shell element and save it to the dictionary
         new_quad = Quad(eleTag, i_nodeTag, j_nodeTag, m_nodeTag, n_nodeTag, 
                 t, E, nu, kx_mod, ky_mod)
-        self.quads[eleTag] = new_quad
+        self.quads[int(eleTag)] = new_quad
+        self._is_ready = False
     
     def add_support(self,nodeTag,active_supports=[1,1,1,1,1,1]):
         '''
@@ -194,10 +197,11 @@ class Model():
             1 is active, 0 is deactivated.
             Default is fixed.
         '''
-        dofs = np.linspace(nodeTag*6,nodeTag*6+5,6,dtype='int32')
-        active_supports = np.array(active_supports,dtype='int32') #convert to standard np.array
+        dofs = int(nodeTag) * 6 + np.arange(6, dtype=np.int32)
+        active_supports = np.asarray(active_supports, dtype=np.int32) #convert to standard np.array
         where_active = np.argwhere(active_supports==1).ravel() #which dofs are active
-        self.known_indices.extend(dofs[where_active]) #append to the global list
+        self.known_indices.extend(dofs[where_active].tolist()) #append to the global list
+        self._is_ready = False
 
     def add_nodal_load(self,nodeTag,nodal_load=[0.0,0.0,0.0,0.0,0.0,0.0]):
         '''
@@ -211,7 +215,8 @@ class Model():
         nodal_load: list
             The applied nodal load in the order of [fx,fy,fz,mx,my,mz]
         '''
-        self.f[nodeTag] = nodal_load
+        self.f[int(nodeTag)] = nodal_load
+        self._is_ready = False
     
     #-------------------------------------------------------------------------------
     # Warm up the model using 'model_ready' to 'freeze' the model ready for analysis
@@ -244,28 +249,27 @@ class Model():
         self.n_quad = len(self.quads)
         self.cnct_quads = self.get_cnct_quads()
         self.prop_quads = jnp.array(self.get_quads_cross_prop())        
+        self._is_ready = True
 
     def get_node_crds(self):
         '''
         Get the coordinates of all nodes.
         Return a 2D array of shape (n_node,3)
         '''
-        xs = jnp.array([[xyz[0] for xyz in self.nodes.values()]],dtype=float)
-        ys = jnp.array([[xyz[1] for xyz in self.nodes.values()]],dtype=float)
-        zs = jnp.array([[xyz[2] for xyz in self.nodes.values()]],dtype=float)
-        return jnp.vstack((xs,ys,zs)).T
+        if not self.nodes:
+            return jnp.zeros((0, 3), dtype=float)
+        sorted_tags = sorted(self.nodes.keys())
+        return jnp.asarray([self.nodes[k] for k in sorted_tags], dtype=float)
     
     def get_loads(self):
         '''
         Get the load vector in 1D.
         Return a 1D array of shape (n_node*6)
-
-        Note: get rid of the for loop.
         '''
         dof = self.get_dofs()
-        load = np.zeros(dof)
-        for node in self.f.keys():
-            load[node*6:node*6+6] = self.f[node] 
+        load = np.zeros(dof, dtype=float)
+        for node, nodal_f in self.f.items():
+            load[node*6:node*6+6] = nodal_f
 
         return load
 
@@ -281,61 +285,56 @@ class Model():
         unknown_indices: ndarray
             indices of unknown displacement
         '''
-        known_id = (np.array(self.known_indices,dtype='int32')).ravel() #convert the active support indices list to np.array
-        all_indices = np.linspace(0,6*len(self.nodes)-1,6*len(self.nodes),dtype='int32') #create a container for all indices
-        unknown_id = all_indices[np.where(np.isin(all_indices,known_id,assume_unique=True,invert=True))] #slice out the known indices 
-        return known_id,unknown_id
+        known_id = np.unique(np.asarray(self.known_indices, dtype=np.int32).ravel())
+        all_indices = np.arange(6 * len(self.nodes), dtype=np.int32)
+        unknown_id = np.setdiff1d(all_indices, known_id, assume_unique=True)
+        return known_id, unknown_id
 
     def get_dofs(self):
         '''
         Get the dofs of the system.
         '''
-        return len(self.nodes.values())*6
+        return len(self.nodes) * 6
     
     def get_cnct_beamcols(self):
         '''
         Get the connectivity matrix of beam-columns.
         Return a 2D array of shape (n_beamcol,2)
         '''
-        i_nodes_tags = np.array([[bc.i_nodeTag for bc in self.beamcols.values()]],dtype='int32')
-        j_nodes_tags = np.array([[bc.j_nodeTag for bc in self.beamcols.values()]],dtype='int32')
-        return np.vstack((i_nodes_tags,j_nodes_tags)).T
+        if not self.beamcols:
+            return np.zeros((0, 2), dtype=np.int32)
+        ordered = [self.beamcols[k] for k in sorted(self.beamcols.keys())]
+        return np.array([[bc.i_nodeTag, bc.j_nodeTag] for bc in ordered], dtype=np.int32)
     
     def get_cnct_quads(self):
         '''
         Get the connectivity matrix of quad elements.
         Return a 2D array of shape (n_quad,4)
         '''
-        i_nodes_tags = np.array([[qd.i_nodeTag for qd in self.quads.values()]],dtype='int32')
-        j_nodes_tags = np.array([[qd.j_nodeTag for qd in self.quads.values()]],dtype='int32')
-        m_nodes_tags = np.array([[qd.m_nodeTag for qd in self.quads.values()]],dtype='int32')
-        n_nodes_tags = np.array([[qd.n_nodeTag for qd in self.quads.values()]],dtype='int32')
-        return np.vstack((i_nodes_tags,j_nodes_tags,m_nodes_tags,n_nodes_tags)).T
+        if not self.quads:
+            return np.zeros((0, 4), dtype=np.int32)
+        ordered = [self.quads[k] for k in sorted(self.quads.keys())]
+        return np.array([[qd.i_nodeTag, qd.j_nodeTag, qd.m_nodeTag, qd.n_nodeTag] for qd in ordered], dtype=np.int32)
     
     def get_beamcols_cross_prop(self):
         '''
         Get cross-sectional properties: E, G, Iy, Iz, J, A
         Return a 2D array of shape (n_beamcol,6)
         '''
-        Es = np.array([[bc.E for bc in self.beamcols.values()]])
-        Gs = np.array([[bc.G for bc in self.beamcols.values()]])
-        Iys = np.array([[bc.Iy for bc in self.beamcols.values()]])
-        Izs = np.array([[bc.Iz for bc in self.beamcols.values()]])
-        Js = np.array([[bc.J for bc in self.beamcols.values()]])
-        As = np.array([[bc.A for bc in self.beamcols.values()]])
-        return np.vstack((Es, Gs, Iys, Izs, Js, As)).T
+        if not self.beamcols:
+            return np.zeros((0, 6), dtype=float)
+        ordered = [self.beamcols[k] for k in sorted(self.beamcols.keys())]
+        return np.array([[bc.E, bc.G, bc.Iy, bc.Iz, bc.J, bc.A] for bc in ordered], dtype=float)
     
     def get_quads_cross_prop(self):
         '''
         Get cross-sectional properties of quads: t, E, nu, kx_mod, ky_mod
         Return a 2D array of shape (n_quad,5)
         '''
-        ts = np.array([[qd.t for qd in self.quads.values()]])
-        Es = np.array([[qd.E for qd in self.quads.values()]])
-        nus = np.array([[qd.nu for qd in self.quads.values()]])
-        kx_mods = np.array([[qd.kx_mod for qd in self.quads.values()]])
-        ky_mods = np.array([[qd.ky_mod for qd in self.quads.values()]])
-        return np.vstack((ts, Es, nus, kx_mods, ky_mods)).T
+        if not self.quads:
+            return np.zeros((0, 5), dtype=float)
+        ordered = [self.quads[k] for k in sorted(self.quads.keys())]
+        return np.array([[qd.t, qd.E, qd.nu, qd.kx_mod, qd.ky_mod] for qd in ordered], dtype=float)
     
     def select_solver(self,which_solver,enforce_scipy_sparse):
         '''
@@ -349,11 +348,11 @@ class Model():
             else:
                 if jax.default_backend() == 'gpu':
                     return solver.jax_sparse_solve
-                elif jax.default_backend() == 'cpu':
-                    print("Cannot use JAX's sparse solver because it only supports GPU at the moment")
+                else:
+                    print("Cannot use JAX's sparse solver on non-GPU backend; falling back to SciPy sparse solver")
                     return solver.sci_sparse_solve
         else:
-            print("Please select the right solver: dense or sparse")
+            raise ValueError(f"Unknown solver '{which_solver}'. Expected 'dense' or 'sparse'.")
 
     def solve(self,which_solver='sparse',enforce_scipy_sparse = True):
         '''
@@ -362,13 +361,15 @@ class Model():
             Dense:
                 cpu & gpu: jax.numpy's dense solve
             Sparse:
-                cpu: original scipy's spsolve TODO:Should be default? Refer to Jax-FDM
-                gpu: jax.experimental.sparse.linalg.spsolve TODO: seems unstable, sometimes output "singular matrix" error when fine using dense solver
+                cpu: original scipy's spsolve
+                gpu: jax.experimental.sparse.linalg.spsolve
         
         Parameters:
-            which_meter: str, either 'sparse' or 'dense'.
+            which_solver: str, either 'sparse' or 'dense'.
             enforce_scipy_sparse: bool, True if using scipy's sparse solver no matter what device is being used
         '''
+        if not self._is_ready:
+            self.model_ready()
         K_aug = assemblemodel.model_K_aug(self) #LHS
         f_aug = assemblemodel.model_f_aug(self) #RHS
         ndof = self.get_dofs() #number of dofs in the system
@@ -377,7 +378,7 @@ class Model():
     
 
     def strain_energy(self):
-        if self.u != None:
+        if self.u is not None:
             return 0.5 * self.nodal_loads @ self.u
         else:
             print("Model has not been analyzed yet.")

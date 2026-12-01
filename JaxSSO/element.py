@@ -12,13 +12,20 @@ References
 3. "Finite Element Analysis Fundamentals", Richard H. Gallagher
 4. PyNite: An open-source FEA solver for python; https://github.com/JWock82/PyNite
 '''
+import jax
+jax.config.update("jax_enable_x64", True)
 import jax.numpy as jnp
 import numpy as np
 from functools import partial
-from jax import  jit,vmap,jacfwd
+from jax import jit, vmap, jacfwd
 from jax.experimental import sparse
-import jax
-jax.config.update("jax_enable_x64", True)
+
+
+def _safe_norm(v, axis=None):
+    """Euclidean norm with exact forward values and finite (zero) AD gradient at v = 0."""
+    sq = jnp.sum(v * v, axis=axis)
+    return jnp.where(sq > 0.0, jnp.sqrt(jnp.where(sq > 0.0, sq, 1.0)), 0.0)
+
 
 #%%
 class BeamCol():
@@ -67,38 +74,52 @@ class BeamCol():
     def T(crds):
         '''
         Returns the transformation matrix between local and global axis.
-        Note the following convention is used:
-            Local x: longitudinal
-            Local y: local x-y plane parallel to global z, local y pointing to global +z
-            Local z: horizontal
+        Uses global Y as the default roll reference axis (matching PyNite / Logan):
+            - General case (Cxz > 0): local x along member (i -> j), local y in X-Z plane, local z = x cross y.
+            - Y-aligned case (Cxz == 0): right-handed orthonormal triad [[0, Cy, 0], [-Cy, 0, 0], [0, 0, 1]].
         Reference: http://www.gcg.ufjf.br/pub/doc132.pdf and https://www.engissol.com/Downloads/Technical%20Notes%20and%20examples.pdf
         '''
-        x1,y1,z1,x2,y2,z2 = crds
-        length = jnp.sqrt((x1 - x2)**2+(y1-y2)**2+(z1 - z2)**2) #the length
-        zero_entry = 0
-        one_entry = 1
-    
+        x1, y1, z1, x2, y2, z2 = crds
+        dx = x2 - x1
+        dy = y2 - y1
+        dz = z2 - z1
+        length = _safe_norm(jnp.array([dx, dy, dz]))
+        length_safe = jnp.where(length > 0.0, length, 1.0)
+        zero_entry = 0.0
+        one_entry = 1.0
 
-        #Projections of C 
-        Cxz_vec = jnp.array([(x2-x1)/length, zero_entry, (z2-z1)/length]) 
-        Cxz = jnp.linalg.norm(Cxz_vec,axis=0)
-        Cx = (x2-x1)/length #projection on x
-        Cy = (y2-y1)/length #projection on y
-        Cz = (z2-z1)/length #projection on z
+        # Projections of member axis
+        Cx = dx / length_safe
+        Cy = dy / length_safe
+        Cz = dz / length_safe
+        ex = jnp.array([Cx, Cy, Cz])
+        Cxz = _safe_norm(jnp.array([Cx, Cz]))
+        Cxz_safe = jnp.where(Cxz > 1e-12, Cxz, 1.0)
+        Cxy = _safe_norm(jnp.array([Cx, Cy]))
+        Cxy_safe = jnp.where(Cxy > 1e-12, Cxy, 1.0)
         sin_alpha = zero_entry
         cos_alpha = one_entry
 
-        #Check if the member only has y-difference
-        dirCos = jnp.where(Cxz==0,jnp.array([[zero_entry, Cy, zero_entry],
-                           [-Cy*cos_alpha,  zero_entry, -cos_alpha],
-                           [-Cy*cos_alpha, zero_entry, sin_alpha]]),
-                      jnp.array([[Cx,Cy,Cz],
-                                 [-1*(Cx*Cy*sin_alpha-Cz*cos_alpha)/Cxz, Cxz*sin_alpha, -1*(Cy*Cz*sin_alpha+Cx*cos_alpha)/Cxz ],
-                                 [(-Cx*Cy*cos_alpha-Cz*sin_alpha)/Cxz, Cxz*cos_alpha,(-Cy*Cz*cos_alpha+Cx*sin_alpha)/Cxz]]))
+        # Smooth Gram-Schmidt triad near global Y (Cxz <= 1e-4) anchored to global +Z reference:
+        # evaluates to [[0, Cy, 0], [-Cy, 0, 0], [0, 0, 1]] at Cx = Cz = 0 while preserving exact dT/d(x,y,z).
+        ey_y0 = jnp.array([-Cy / Cxy_safe, Cx / Cxy_safe, zero_entry])
+        ez_y0 = jnp.cross(ex, ey_y0)
+        ey_y = cos_alpha * ey_y0 + sin_alpha * ez_y0
+        ez_y = -sin_alpha * ey_y0 + cos_alpha * ez_y0
+
+        dirCos = jnp.where(
+            Cxz <= 1e-4,
+            jnp.stack([ex, ey_y, ez_y], axis=0),
+            jnp.array([
+                [Cx, Cy, Cz],
+                [-(Cx * Cy * sin_alpha - Cz * cos_alpha) / Cxz_safe, Cxz * sin_alpha, -(Cy * Cz * sin_alpha + Cx * cos_alpha) / Cxz_safe],
+                [(-Cx * Cy * cos_alpha - Cz * sin_alpha) / Cxz_safe, Cxz * cos_alpha, (-Cy * Cz * cos_alpha + Cx * sin_alpha) / Cxz_safe],
+            ]),
+        )
 
         # Build the transformation matrix
         transMatrix = jnp.zeros((12, 12))
-        transMatrix = transMatrix.at[0:3,0:3].set(dirCos)
+        transMatrix = transMatrix.at[0:3, 0:3].set(dirCos)
         transMatrix = transMatrix.at[3:6, 3:6].set(dirCos)
         transMatrix = transMatrix.at[6:9, 6:9].set(dirCos)
         transMatrix = transMatrix.at[9:12, 9:12].set(dirCos)
@@ -110,8 +131,8 @@ class BeamCol():
         Return the element's stiffness matrix WITHOUT coordinate transformation
         '''
         x1,y1,z1,x2,y2,z2 = crds
-        L = jnp.sqrt((x1 - x2)**2+(y1-y2)**2+(z1 - z2)**2) #length
-        zeros_entry = 0 #zero entry in the matrix
+        L = _safe_norm(jnp.array([x2 - x1, y2 - y1, z2 - z1])) #length
+        zeros_entry = 0.0 #zero entry in the matrix
         k = jnp.array([[A*E/L,  zeros_entry,             zeros_entry,             zeros_entry,      zeros_entry,            zeros_entry,            -A*E/L, zeros_entry,             zeros_entry,             zeros_entry,      zeros_entry,            zeros_entry],
                         [zeros_entry,      12*E*Iz/L**3,  zeros_entry,             zeros_entry,      zeros_entry,            6*E*Iz/L**2,  zeros_entry,      -12*E*Iz/L**3, zeros_entry,             zeros_entry,      zeros_entry,            6*E*Iz/L**2],
                         [zeros_entry,      zeros_entry,             12*E*Iy/L**3,  zeros_entry,      -6*E*Iy/L**2, zeros_entry,            zeros_entry,      zeros_entry,             -12*E*Iy/L**3, zeros_entry,      -6*E*Iy/L**2, zeros_entry],
@@ -131,11 +152,10 @@ class BeamCol():
     def element_K_beamcol(crds,E,G,Iy,Iz,J,A):
         '''
         Given the attributes of a beam-column. Return element's stiffness matrix in global coordinate system.
-        The element's stiffness matrix is flattened (raveled).
         '''
-        ele_K_local = BeamCol.K_local(crds,E,G,Iy,Iz,J,A) # Element's stiffness matrix, before coordinate trnasformation
-        ele_T = BeamCol.T(crds) #Coordinate transormation matrix
-        ele_K_global = jnp.matmul(jnp.linalg.solve(ele_T,ele_K_local),ele_T)
+        ele_K_local = BeamCol.K_local(crds,E,G,Iy,Iz,J,A) # Element's stiffness matrix, before coordinate transformation
+        ele_T = BeamCol.T(crds) # Orthogonal coordinate transformation matrix (T^-1 = T.T)
+        ele_K_global = ele_T.T @ ele_K_local @ ele_T
         return ele_K_global
     
     @staticmethod
@@ -143,7 +163,10 @@ class BeamCol():
         '''
         Given the node tags of a beam-column, return the corresponding indices (rows, columns) of this beam column in the global stiffness matrix.
         '''
-        indices_dof = jnp.hstack((jnp.linspace(i_nodeTag*6,i_nodeTag*6+5,6,dtype='int32'),jnp.linspace(j_nodeTag*6,j_nodeTag*6+5,6,dtype='int32'))) #indices represented the dofs of this beamcol
+        offsets = jnp.arange(6, dtype=jnp.int32)
+        i_tag = jnp.asarray(i_nodeTag, dtype=jnp.int32)
+        j_tag = jnp.asarray(j_nodeTag, dtype=jnp.int32)
+        indices_dof = jnp.hstack((i_tag * 6 + offsets, j_tag * 6 + offsets)) #indices representing the dofs of this beamcol
         rows,cols = jnp.meshgrid(indices_dof,indices_dof,indexing='ij')#rows and columns
         indices = jnp.vstack((rows.ravel(),cols.ravel())).T #indices in global stiffness matrix
         return indices
@@ -340,7 +363,7 @@ class BeamCol():
         K_indices = BeamCol.element_K_beamcol_indices(i_nodeTag,j_nodeTag) # Shape of (144,2), each row contains row & col info in the K matrix
         expand_K_indices = jnp.repeat(K_indices,6,axis=0) #expand the indices array for 6 coordinates of each element, shape of (864,2)
         node_indices = jnp.hstack((jnp.repeat(i_nodeTag,3),jnp.repeat(j_nodeTag,3))) #Shape of (6,), tags for nodal coordinates
-        xyz_id = jnp.hstack((jnp.linspace(0,2,3,dtype='int32'),jnp.linspace(0,2,3,dtype='int32'))) #Shape of (6,), xyz identifier
+        xyz_id = jnp.hstack((jnp.arange(3,dtype=jnp.int32),jnp.arange(3,dtype=jnp.int32))) #Shape of (6,), xyz identifier
         params_indices = jnp.vstack((jnp.tile(node_indices,144).T,jnp.tile(xyz_id,144).T)).T #shape of (864,2), indices for the dk_dcrds parameters
         return jnp.hstack((expand_K_indices,params_indices)) #shape of (864,4)
 
@@ -353,7 +376,7 @@ class BeamCol():
         K_indices = BeamCol.element_K_beamcol_indices(i_nodeTag,j_nodeTag) # Shape of (144,2), each row contains row & col info in the K matrix
         expand_K_indices = jnp.repeat(K_indices,6,axis=0) #expand the indices array for 6 coordinates of each element, shape of (864,2)
         ele_indices = jnp.repeat(ele_i,6) #Shape of (6,), tags for element
-        prop_id = jnp.linspace(0,5,6,dtype='int32') #Shape of (6,), property identifier
+        prop_id = jnp.arange(6,dtype=jnp.int32) #Shape of (6,), property identifier
         params_indices = jnp.vstack((jnp.tile(ele_indices,144).T,jnp.tile(prop_id,144).T)).T #shape of (864,2), indices for the dk_dcrds parameters
         return jnp.hstack((expand_K_indices,params_indices)) #shape of (864,4)
 
@@ -392,32 +415,44 @@ class Truss():
         '''
         Returns the transformation matrix between local and global axis.
         '''
-        x1,y1,z1,x2,y2,z2 = crds
-        length = jnp.sqrt((x1 - x2)**2+(y1-y2)**2+(z1 - z2)**2) #the length
-        zero_entry = 0
-        one_entry = 1
-    
+        x1, y1, z1, x2, y2, z2 = crds
+        dx = x2 - x1
+        dy = y2 - y1
+        dz = z2 - z1
+        length = _safe_norm(jnp.array([dx, dy, dz]))
+        length_safe = jnp.where(length > 0.0, length, 1.0)
+        zero_entry = 0.0
+        one_entry = 1.0
 
-        #Projections of C 
-        Cxz_vec = jnp.array([(x2-x1)/length, zero_entry, (z2-z1)/length]) 
-        Cxz = jnp.linalg.norm(Cxz_vec,axis=0)
-        Cx = (x2-x1)/length #projection on x
-        Cy = (y2-y1)/length #projection on y
-        Cz = (z2-z1)/length #projection on z
+        Cx = dx / length_safe
+        Cy = dy / length_safe
+        Cz = dz / length_safe
+        ex = jnp.array([Cx, Cy, Cz])
+        Cxz = _safe_norm(jnp.array([Cx, Cz]))
+        Cxz_safe = jnp.where(Cxz > 1e-12, Cxz, 1.0)
+        Cxy = _safe_norm(jnp.array([Cx, Cy]))
+        Cxy_safe = jnp.where(Cxy > 1e-12, Cxy, 1.0)
         sin_alpha = zero_entry
         cos_alpha = one_entry
 
-        #Check if the member only has y-difference
-        dirCos = jnp.where(Cxz==0,jnp.array([[zero_entry, Cy, zero_entry],
-                           [-Cy*cos_alpha, zero_entry, sin_alpha],
-                           [Cy*cos_alpha,  zero_entry, cos_alpha]]),
-                      jnp.array([[Cx,Cy,Cz],
-                            [(-Cx*Cy*cos_alpha-Cz*sin_alpha)/Cxz, Cxz*cos_alpha,(-Cy*Cz*cos_alpha+Cx*sin_alpha)/Cxz],
-                                 [(Cx*Cy*sin_alpha-Cz*cos_alpha)/Cxz, -Cxz*sin_alpha, (Cy*Cz*sin_alpha+Cx*cos_alpha)/Cxz ]]))
+        ey_y0 = jnp.array([-Cy / Cxy_safe, Cx / Cxy_safe, zero_entry])
+        ez_y0 = jnp.cross(ex, ey_y0)
+        ey_y = cos_alpha * ey_y0 + sin_alpha * ez_y0
+        ez_y = -sin_alpha * ey_y0 + cos_alpha * ez_y0
+
+        dirCos = jnp.where(
+            Cxz <= 1e-4,
+            jnp.stack([ex, ey_y, ez_y], axis=0),
+            jnp.array([
+                [Cx, Cy, Cz],
+                [(-Cx * Cy * cos_alpha - Cz * sin_alpha) / Cxz_safe, Cxz * cos_alpha, (-Cy * Cz * cos_alpha + Cx * sin_alpha) / Cxz_safe],
+                [(Cx * Cy * sin_alpha - Cz * cos_alpha) / Cxz_safe, -Cxz * sin_alpha, (Cy * Cz * sin_alpha + Cx * cos_alpha) / Cxz_safe],
+            ]),
+        )
 
         # Build the transformation matrix
         transMatrix = jnp.zeros((12, 12))
-        transMatrix = transMatrix.at[0:3,0:3].set(dirCos)
+        transMatrix = transMatrix.at[0:3, 0:3].set(dirCos)
         transMatrix = transMatrix.at[3:6, 3:6].set(dirCos)
         transMatrix = transMatrix.at[6:9, 6:9].set(dirCos)
         transMatrix = transMatrix.at[9:12, 9:12].set(dirCos)
@@ -482,8 +517,8 @@ class Quad():
         edge_34 = jnp.array([X4 - X3, Y4 - Y3, Z4 - Z3]).T
         
         
-        area_1 = jnp.linalg.norm(jnp.cross(edge_12, edge_14)) * 0.5
-        area_2 = jnp.linalg.norm(jnp.cross(edge_34, edge_32)) * 0.5
+        area_1 = _safe_norm(jnp.cross(edge_12, edge_14)) * 0.5
+        area_2 = _safe_norm(jnp.cross(edge_34, edge_32)) * 0.5
         return area_1+area_2
     @staticmethod
     def loc_crds(crds):
@@ -516,11 +551,11 @@ class Quad():
         y_axis = jnp.cross(z_axis, x_axis)
 
         # Convert the x and y axes into unit vectors
-        x_axis = x_axis/jnp.linalg.norm(x_axis)
-        y_axis = y_axis/jnp.linalg.norm(y_axis)
-        z_axis = z_axis/jnp.linalg.norm(z_axis)
-        z_axis_tri1 = z_axis_tri1/jnp.linalg.norm(z_axis_tri1) #normal based on node 1,2,3
-        z_axis_tri2 = z_axis_tri2/jnp.linalg.norm(z_axis_tri2) #normal based on node 1,3,4
+        x_axis = x_axis/_safe_norm(x_axis)
+        y_axis = y_axis/_safe_norm(y_axis)
+        z_axis = z_axis/_safe_norm(z_axis)
+        z_axis_tri1 = z_axis_tri1/_safe_norm(z_axis_tri1) #normal based on node 1,2,3
+        z_axis_tri2 = z_axis_tri2/_safe_norm(z_axis_tri2) #normal based on node 1,3,4
 
         # Calculate the local (x, y) coordinates for each node
         # Node 3 of this element is the origin
@@ -562,11 +597,11 @@ class Quad():
         y_axis = jnp.cross(z_axis, x_axis)
 
         # Convert the x and y axes into unit vectors
-        x_axis = x_axis/jnp.linalg.norm(x_axis)
-        y_axis = y_axis/jnp.linalg.norm(y_axis)
-        z_axis = z_axis/jnp.linalg.norm(z_axis)
-        z_axis_tri1 = z_axis_tri1/jnp.linalg.norm(z_axis_tri1) #normal based on node 1,2,3
-        z_axis_tri2 = z_axis_tri2/jnp.linalg.norm(z_axis_tri2) #normal based on node 1,3,4
+        x_axis = x_axis/_safe_norm(x_axis)
+        y_axis = y_axis/_safe_norm(y_axis)
+        z_axis = z_axis/_safe_norm(z_axis)
+        z_axis_tri1 = z_axis_tri1/_safe_norm(z_axis_tri1) #normal based on node 1,2,3
+        z_axis_tri2 = z_axis_tri2/_safe_norm(z_axis_tri2) #normal based on node 1,3,4
 
         # Calculate the local (x, y) coordinates for each node
         # Node 3 of this element is the origin
@@ -606,9 +641,9 @@ class Quad():
         y_axis = jnp.cross(z_axis, x_axis)
 
         # Convert the x and y axes into unit vectors
-        x_axis = x_axis/jnp.linalg.norm(x_axis)
-        y_axis = y_axis/jnp.linalg.norm(y_axis)
-        z_axis = z_axis/jnp.linalg.norm(z_axis)
+        x_axis = x_axis/_safe_norm(x_axis)
+        y_axis = y_axis/_safe_norm(y_axis)
+        z_axis = z_axis/_safe_norm(z_axis)
 
         # Create the direction cosines matrix.
         dirCos = jnp.array([x_axis,
@@ -661,9 +696,9 @@ class Quad():
         y_axis = jnp.cross(z_axis, x_axis)
 
         # Convert the x and y axes into unit vectors
-        x_axis = x_axis/jnp.linalg.norm(x_axis)
-        y_axis = y_axis/jnp.linalg.norm(y_axis)
-        z_axis = z_axis/jnp.linalg.norm(z_axis)
+        x_axis = x_axis/_safe_norm(x_axis)
+        y_axis = y_axis/_safe_norm(y_axis)
+        z_axis = z_axis/_safe_norm(z_axis)
 
         # Create the direction cosines matrix.
         dirCos = jnp.array([x_axis,
@@ -758,8 +793,8 @@ class Quad():
         r_axis = jnp.array([(x1 + x4)/2 - (x2 + x3)/2, (y1 + y4)/2 - (y2 + y3)/2, 0.]).T
         s_axis = jnp.array([(x1 + x2)/2 - (x3 + x4)/2, (y1 + y2)/2 - (y3 + y4)/2, 0.]).T
 
-        r_axis = r_axis/jnp.linalg.norm(r_axis)
-        s_axis = s_axis/jnp.linalg.norm(s_axis)
+        r_axis = r_axis/_safe_norm(r_axis)
+        s_axis = s_axis/_safe_norm(s_axis)
 
         #alpha = arccos(dot(r_axis, x_axis))
         #beta = arccos(dot(s_axis, x_axis))
@@ -767,8 +802,8 @@ class Quad():
         # Reference 2, Equations 5.103 and 5.104 (p. 426)
         det_J = jnp.linalg.det(J(new_xys,r,s))
 
-        gr = ((Cx + r*Bx)**2 + (Cy + r*By)**2)**0.5/(8*det_J)
-        gs = ((Ax + s*Bx)**2 + (Ay + s*By)**2)**0.5/(8*det_J)
+        gr = _safe_norm(jnp.array([Cx + r*Bx, Cy + r*By]))/(8*det_J)
+        gs = _safe_norm(jnp.array([Ax + s*Bx, Ay + s*By]))/(8*det_J)
 
         # d      =           [    w1           theta_x1             theta_y1             w2            theta_x2              theta_y2            w3             theta_x3             theta_y3         w4             theta_x4             theta_y4      ]
         gamma_rz = gr*jnp.array([[(1 + s)/2, -(y1 - y2)*(1 + s)/4, (x1 - x2)*(1 + s)/4, -(1 + s)/2,  -(y1 - y2)*(1 + s)/4, (x1 - x2)*(1 + s)/4, -(1 - s)/2, -(y4 - y3)*(1 - s)/4, (x4 - x3)*(1 - s)/4, (1 - s)/2,  -(y4 - y3)*(1 - s)/4, (x4 - x3)*(1 - s)/4]])
@@ -789,11 +824,10 @@ class Quad():
         # In our cooridinate system, the local 3-1 vector is the local x-axis. which can avoid the
         # aforementioned issue.
         # However, here the r-axis is clockwise with respect to the x-axis.
-        # so change the sign of sin_alpha. TODO:??Really,yes......
+        # so change the sign of sin_alpha.
 
-        #Minus sign sin_alpha = -jnp.linalg.norm(jnp.cross(r_axis, x_axis)) 
-        sin_alpha = -jnp.linalg.norm(jnp.cross(r_axis, x_axis)) 
-        sin_beta = jnp.linalg.norm(jnp.cross(s_axis, x_axis)) 
+        sin_alpha = -_safe_norm(jnp.cross(r_axis, x_axis)) 
+        sin_beta = _safe_norm(jnp.cross(s_axis, x_axis)) 
 
         B_gamma_MITC4 = jnp.vstack((gamma_rz*sin_beta - gamma_sz*sin_alpha,-gamma_rz*cos_beta + gamma_sz*cos_alpha))
         
@@ -888,8 +922,8 @@ class Quad():
         # Step through each term in the unexpanded stiffness matrix
         # i = Unexpanded matrix row
         
-        i_vec = np.linspace(0,11,12,dtype='int32')
-        j_vec = np.linspace(0,11,12,dtype='int32')
+        i_vec = np.arange(12,dtype=np.int32)
+        j_vec = np.arange(12,dtype=np.int32)
         i_arr,j_arr = np.meshgrid(i_vec,j_vec,indexing='ij')
 
         m_arr = np.array([[ 2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2],
@@ -1007,8 +1041,8 @@ class Quad():
         '''
         # Step through each term in the unexpanded stiffness matrix
         # i = Unexpanded matrix row
-        i_vec = np.linspace(0,7,8,dtype='int32')
-        j_vec = np.linspace(0,7,8,dtype='int32')
+        i_vec = np.arange(8,dtype=np.int32)
+        j_vec = np.arange(8,dtype=np.int32)
         i_arr,j_arr = np.meshgrid(i_vec,j_vec,indexing='ij')
 
         m_arr = np.array([[ 0,  0,  0,  0,  0,  0,  0,  0],
@@ -1074,23 +1108,21 @@ class Quad():
     def element_K_quad(crds, t, E, nu, kx_mod, ky_mod):
         '''
         Given the attributes of a quad. Return element's stiffness matrix in global coordinate system.
-        The element's stiffness matrix is flattened (raveled).
         '''
-        ele_Km = Quad.k_m(crds, t, E, nu, Quad.loc_crds, Quad.Cm, Quad.B_m, Quad.J, Quad.index_k_m, kx_mod, ky_mod) # Element's stiffness matrix (membrane), before coordinate trnasformation.
-        ele_Kb = Quad.k_b(crds, t, E, nu, Quad.Cb, Quad.Cs, Quad.J, Quad.B_kappa, Quad.loc_crds, Quad.B_gamma_MITC4, Quad.index_k_b, kx_mod=1.0, ky_mod=1.0) # Element's stiffness matrix (bending), before coordinate trnasformation.
+        ele_Km = Quad.k_m(crds, t, E, nu, Quad.loc_crds, Quad.Cm, Quad.B_m, Quad.J, Quad.index_k_m, kx_mod, ky_mod) # Element's stiffness matrix (membrane), before coordinate transformation.
+        ele_Kb = Quad.k_b(crds, t, E, nu, Quad.Cb, Quad.Cs, Quad.J, Quad.B_kappa, Quad.loc_crds, Quad.B_gamma_MITC4, Quad.index_k_b, kx_mod=1.0, ky_mod=1.0) # Element's stiffness matrix (bending), before coordinate transformation.
         ele_K = ele_Km + ele_Kb #Sum bending & membrane contribution
-        ele_T = Quad.T(crds) #Coordinate transormation matrix
-        ele_K_global = jnp.matmul(jnp.linalg.solve(ele_T,ele_K),ele_T)
+        ele_T = Quad.T(crds) # Orthogonal coordinate transformation matrix (T^-1 = T.T)
+        ele_K_global = ele_T.T @ ele_K @ ele_T
         return ele_K_global
 
     @staticmethod
     def element_K_quad_local(crds, t, E, nu, kx_mod, ky_mod):
         '''
-        Given the attributes of a quad. Return element's stiffness matrix in global coordinate system.
-        The element's stiffness matrix is flattened (raveled).
+        Given the attributes of a quad. Return element's stiffness matrix in local coordinate system.
         '''
-        ele_Km = Quad.k_m(crds, t, E, nu, Quad.loc_crds, Quad.Cm, Quad.B_m, Quad.J, Quad.index_k_m, kx_mod, ky_mod) # Element's stiffness matrix (membrane), before coordinate trnasformation.
-        ele_Kb = Quad.k_b(crds, t, E, nu, Quad.Cb, Quad.Cs, Quad.J, Quad.B_kappa, Quad.loc_crds, Quad.B_gamma_MITC4, Quad.index_k_b, kx_mod=1.0, ky_mod=1.0) # Element's stiffness matrix (bending), before coordinate trnasformation.
+        ele_Km = Quad.k_m(crds, t, E, nu, Quad.loc_crds, Quad.Cm, Quad.B_m, Quad.J, Quad.index_k_m, kx_mod, ky_mod) # Element's stiffness matrix (membrane), before coordinate transformation.
+        ele_Kb = Quad.k_b(crds, t, E, nu, Quad.Cb, Quad.Cs, Quad.J, Quad.B_kappa, Quad.loc_crds, Quad.B_gamma_MITC4, Quad.index_k_b, kx_mod=1.0, ky_mod=1.0) # Element's stiffness matrix (bending), before coordinate transformation.
         ele_K = ele_Km + ele_Kb #Sum bending & membrane contribution
         return ele_K
 
@@ -1099,8 +1131,12 @@ class Quad():
         '''
         Given the node tags of a quad shell, return the corresponding indices (rows, columns) of this quad in the global stiffness matrix.
         '''
-        indices_dof = jnp.hstack((jnp.linspace(i_nodeTag*6,i_nodeTag*6+5,6,dtype='int32'),jnp.linspace(j_nodeTag*6,j_nodeTag*6+5,6,dtype='int32'),
-                        jnp.linspace(m_nodeTag*6,m_nodeTag*6+5,6,dtype='int32'),jnp.linspace(n_nodeTag*6,n_nodeTag*6+5,6,dtype='int32'))) #indices represented the dofs of this quad
+        offsets = jnp.arange(6, dtype=jnp.int32)
+        i_tag = jnp.asarray(i_nodeTag, dtype=jnp.int32)
+        j_tag = jnp.asarray(j_nodeTag, dtype=jnp.int32)
+        m_tag = jnp.asarray(m_nodeTag, dtype=jnp.int32)
+        n_tag = jnp.asarray(n_nodeTag, dtype=jnp.int32)
+        indices_dof = jnp.hstack((i_tag * 6 + offsets, j_tag * 6 + offsets, m_tag * 6 + offsets, n_tag * 6 + offsets)) #indices representing the dofs of this quad
         rows,cols = jnp.meshgrid(indices_dof,indices_dof,indexing='ij')#rows and columns
         indices = jnp.vstack((rows.ravel(),cols.ravel())).T #indices in global stiffness matrix
         return indices
@@ -1114,7 +1150,7 @@ class Quad():
     @jit
     def K_local_quad(node_crds,prop,cnct):
         '''
-        Return ndarray that stores the local stiffness matrix of all beam-columns.
+        Return ndarray that stores the local stiffness matrix of all quads.
 
         Parameters:
         ----------
@@ -1145,7 +1181,7 @@ class Quad():
         m_nodeTags = cnct[:,2] # m-node tags
         n_nodeTags = cnct[:,3] # n-node tags
 
-        # Convert nodal coordinates to beamcol coordinates
+        # Convert nodal coordinates to quad coordinates
         i_crds = node_crds[i_nodeTags,:] #shape of (n_quad,3)
         j_crds = node_crds[j_nodeTags,:] #shape of (n_quad,3)
         m_crds = node_crds[m_nodeTags,:] #shape of (n_quad,3)
@@ -1154,10 +1190,11 @@ class Quad():
 
         return vmap(Quad.element_K_quad_local)(e_crds,ts,Es,nus,kx_mods,ky_mods)
 
+    @staticmethod
     @jit
     def T_quad(node_crds,cnct):
         '''
-        Return ndarray that stores all the coordinate transformation matrix of all beam-columns.
+        Return ndarray that stores all the coordinate transformation matrix of all quads.
 
         Parameters:
         ----------
@@ -1178,7 +1215,7 @@ class Quad():
         m_nodeTags = cnct[:,2] # m-node tags
         n_nodeTags = cnct[:,3] # n-node tags
 
-        # Convert nodal coordinates to beamcol coordinates
+        # Convert nodal coordinates to quad coordinates
         i_crds = node_crds[i_nodeTags,:] #shape of (n_quad,3)
         j_crds = node_crds[j_nodeTags,:] #shape of (n_quad,3)
         m_crds = node_crds[m_nodeTags,:] #shape of (n_quad,3)
@@ -1187,6 +1224,7 @@ class Quad():
 
         return vmap(Quad.T,in_axes=(0))(e_crds)
 
+    @staticmethod
     @partial(jit,static_argnums=(3))
     def K_quad(node_crds,prop,cnct,ndof):
         '''
