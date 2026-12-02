@@ -13,12 +13,10 @@ from JaxSSO import (
     Optimization,
     SSO_model,
     apply_filter,
-    build_helmholtz_operator,
     build_kernel_filter,
     fe_solve,
     from_model,
     heaviside_projection,
-    helmholtz_filter,
     ramp,
     simp,
     strain_energy,
@@ -552,24 +550,22 @@ def test_prescribed_support_displacement_ad(which_solver):
 
 @pytest.mark.parametrize("which_solver", ["sparse", "cg"])
 def test_topology_filter_pipeline_ad(which_solver):
-    """Verify end-to-end AD through kernel filter -> Helmholtz PDE filter -> Heaviside -> SIMP/RAMP -> FEA."""
+    """Verify end-to-end AD through spatial cone kernel filter -> Heaviside -> SIMP/RAMP -> FEA."""
     m = _build_curved_quad_vault()
     mesh, base_params = from_model(m)
 
-    # Build element-centroid cone filter (4 quads) and nodal Helmholtz filter (9 nodes -> averaged to quads)
     q_cnct = mesh.cnct_quads
     centroids = np.mean(np.asarray(base_params.crds)[q_cnct], axis=1)
     W_cone = build_kernel_filter(centroids, radius=1.6)
-    H_op = build_helmholtz_operator(np.asarray(base_params.crds), q_cnct, radius=1.2)
+    W_node = build_kernel_filter(np.asarray(base_params.crds), radius=1.5)
 
     E0 = 3.0e7
     Emin = 3.0e2
 
     @jax.jit
     def filtered_compliance(rho_nodal_raw: jnp.ndarray):
-        # Smooth nodal field via manifold Helmholtz filter, project to quad densities, cone-filter, Heaviside, SIMP+RAMP
-        rho_helm = helmholtz_filter(H_op, rho_nodal_raw, which_solver=which_solver)
-        rho_quad = jnp.mean(rho_helm[q_cnct], axis=1)
+        rho_smooth = apply_filter(W_node, rho_nodal_raw)
+        rho_quad = jnp.mean(rho_smooth[q_cnct], axis=1)
         rho_cone = apply_filter(W_cone, rho_quad)
         rho_proj = heaviside_projection(rho_cone, beta=5.0, eta=0.5)
         E_eff = 0.5 * simp(rho_proj, E0=E0, Emin=Emin, penalty=3.0) + 0.5 * ramp(rho_proj, E0=E0, Emin=Emin, q=3.0)

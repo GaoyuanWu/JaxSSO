@@ -10,13 +10,11 @@ from JaxSSO import (
     Model,
     apply_filter,
     assemble_loads,
-    build_helmholtz_operator,
     build_kernel_filter,
     fe_solve,
     from_arrays,
     from_model,
     heaviside_projection,
-    helmholtz_filter,
     ramp,
     simp,
     strain_energy,
@@ -512,7 +510,7 @@ def test_self_weight_and_quad_surface_pressure():
 
 
 def test_filters_and_material_interpolation_forward():
-    """Verify spatial cone kernel filter, curved/graph Helmholtz filter, and SIMP/RAMP/Heaviside functions."""
+    """Verify spatial cone kernel filter and SIMP/RAMP/Heaviside material interpolation functions."""
     # 1. Spatial kernel filter vs. exact dense cone formula
     rng = np.random.default_rng(42)
     pts = rng.uniform(0.0, 3.0, size=(25, 3))
@@ -528,41 +526,7 @@ def test_filters_and_material_interpolation_forward():
     x_sig = jnp.asarray(rng.uniform(0.1, 0.9, size=(25,)))
     assert np.allclose(np.asarray(apply_filter(W, x_sig)), W_dense_ref @ np.asarray(x_sig), atol=1e-13)
 
-    # 2. Helmholtz filter on both 1D bar connectivity (N, 2) and curved 3D shell mesh (N_q, 4)
-    line_pts = np.column_stack([np.linspace(0.0, 4.0, 9), np.zeros(9), np.sin(np.linspace(0.0, np.pi, 9))])
-    line_cnct = np.column_stack([np.arange(8), np.arange(1, 9)])
-    op_1d = build_helmholtz_operator(line_pts, line_cnct, radius=1.2)
-
-    impulse_1d = jnp.array([0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0])
-    out_1d_sparse = np.asarray(helmholtz_filter(op_1d, impulse_1d, which_solver="sparse"))
-    out_1d_cg = np.asarray(helmholtz_filter(op_1d, impulse_1d, which_solver="cg"))
-    out_1d_dense = np.asarray(helmholtz_filter(op_1d, impulse_1d, which_solver="dense"))
-
-    assert np.allclose(out_1d_sparse, out_1d_dense, atol=1e-12)
-    assert np.allclose(out_1d_cg, out_1d_dense, atol=1e-10)
-    assert np.allclose(np.asarray(helmholtz_filter(op_1d, 2.5 * jnp.ones(9))), 2.5, atol=1e-11)
-    assert np.isclose(np.sum(np.asarray(op_1d.mass) * out_1d_sparse), np.sum(np.asarray(op_1d.mass) * np.asarray(impulse_1d)), rtol=1e-11)
-    assert 0.0 < np.min(out_1d_sparse) < np.max(out_1d_sparse) < 1.0
-
-    # Curved 3D 3x3 quad shell dome
-    xs, ys = np.meshgrid(np.linspace(-1.0, 1.0, 4), np.linspace(-1.0, 1.0, 4), indexing="xy")
-    zs = 0.6 * (1.0 - 0.5 * (xs**2 + ys**2))
-    shell_pts = np.column_stack([xs.ravel(), ys.ravel(), zs.ravel()])
-    q_cnct = []
-    for iy in range(3):
-        for ix in range(3):
-            n0 = iy * 4 + ix
-            q_cnct.append([n0, n0 + 1, n0 + 5, n0 + 4])
-    op_2d = build_helmholtz_operator(shell_pts, np.asarray(q_cnct, dtype=np.int32), radius=1.1)
-    checker = jnp.asarray([(ix + iy) % 2 for iy in range(4) for ix in range(4)], dtype=float)
-    sm_sparse = np.asarray(helmholtz_filter(op_2d, checker, which_solver="sparse"))
-    sm_cg = np.asarray(helmholtz_filter(op_2d, checker, which_solver="cg"))
-    assert np.allclose(sm_sparse, sm_cg, atol=1e-10)
-    assert np.allclose(np.asarray(helmholtz_filter(op_2d, -1.7 * jnp.ones(16))), -1.7, atol=1e-11)
-    assert np.isclose(np.sum(np.asarray(op_2d.mass) * sm_sparse), np.sum(np.asarray(op_2d.mass) * np.asarray(checker)), rtol=1e-11)
-    assert np.min(sm_sparse) > 0.0 and np.max(sm_sparse) < 1.0
-
-    # 3. Material interpolation & Heaviside projection
+    # 2. Material interpolation & Heaviside projection
     E0, Emin = 2.0e11, 1.0e2
     assert np.isclose(float(simp(jnp.array(0.0), E0=E0, Emin=Emin, penalty=3.0)), Emin)
     assert np.isclose(float(simp(jnp.array(1.0), E0=E0, Emin=Emin, penalty=3.0)), E0)

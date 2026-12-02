@@ -9,12 +9,9 @@ __version__ = "1.0.1"
 from . import filters
 from .element import BeamCol, Quad, Truss
 from .filters import (
-    HelmholtzOperator,
     apply_filter,
-    build_helmholtz_operator,
     build_kernel_filter,
     heaviside_projection,
-    helmholtz_filter,
     ramp,
     simp,
 )
@@ -54,11 +51,8 @@ __all__ = [
     "fe_solve",
     "strain_energy",
     "filters",
-    "HelmholtzOperator",
     "build_kernel_filter",
     "apply_filter",
-    "build_helmholtz_operator",
-    "helmholtz_filter",
     "simp",
     "ramp",
     "heaviside_projection",

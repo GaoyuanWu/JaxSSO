@@ -300,6 +300,16 @@ def dense_partitioned_solve(K_uu: sparse.BCOO, b_free: jnp.ndarray) -> jnp.ndarr
     return jnp.linalg.solve(K_dense, b_free)
 
 
+def _splu_spd(mat):
+    """Factorize an SPD (or nearly symmetric) sparse CSC matrix using SuperLU SymmetricMode."""
+    return splu_scipy(
+        mat,
+        permc_spec="MMD_AT_PLUS_A",
+        diag_pivot_thresh=0.001,
+        options={"SymmetricMode": True},
+    )
+
+
 def _sci_lu_primal_and_token(K_uu: sparse.BCOO, b_free: jnp.ndarray):
     """Factorize K_uu via SuperLU on host, solve K_uu u = b_free, and return (u_free, cache_token)."""
     n_free = K_uu.shape[0]
@@ -312,7 +322,7 @@ def _sci_lu_primal_and_token(K_uu: sparse.BCOO, b_free: jnp.ndarray):
             (np.asarray(data), (idx[:, 0], idx[:, 1])),
             shape=(n_free, n_free),
         )
-        lu = splu_scipy(mat)
+        lu = _splu_spd(mat)
         sol = np.asarray(lu.solve(np.asarray(b)), dtype=np.asarray(b).dtype)
         tok = _store_lu_factor(lu)
         return sol, tok
@@ -334,7 +344,7 @@ def _sci_lu_primal_and_token(K_uu: sparse.BCOO, b_free: jnp.ndarray):
 @jax.custom_vjp
 def sci_partitioned_solve(K_uu: sparse.BCOO, b_free: jnp.ndarray) -> jnp.ndarray:
     """
-    Sparse direct solve of K_uu u_u = b_u using SciPy SuperLU (`splu`).
+    Sparse direct solve of K_uu u_u = b_u using SciPy SuperLU (`splu` in SymmetricMode).
     Caches the forward LU factorization and reuses it (`trans='T'`) in the backward adjoint solve,
     cutting forward+backward factorization cost in half while avoiding BCOO sort/BCSR conversion.
     """
@@ -362,7 +372,7 @@ def _sci_partitioned_solve_bwd(res, g: jnp.ndarray):
                 (np.asarray(data), (idx[:, 0], idx[:, 1])),
                 shape=(n_free, n_free),
             )
-            lu = splu_scipy(mat)
+            lu = _splu_spd(mat)
         lam_np = lu.solve(np.asarray(rhs_g), trans="T")
         return np.asarray(lam_np, dtype=np.asarray(rhs_g).dtype)
 
