@@ -13,25 +13,43 @@ Developed by [Gaoyuan Wu](https://gaoyuanwu.github.io/) @ Princeton.
 * Automatic differentiation (AD): an easy and accurate way for gradient evaluation. The implementation of AD avoids deriving derivatives manually or trauncation errors from numerical differentiation. AD is handy for sensitivity analysis of gradient-based optimization and training of neural networks (NN) with differentiable physics.
 * Acclerated linear algebra (XLA) and just-in-time compilation: these features in JAX boost the gradient evaluation
 * Hardware acceleration: run on GPUs and TPUs for **faster** experience
-* Support beam-column elements and MITC-4 quadrilateral shell elements
-* Shape optimization, size optimization and topology optimization
-* Seamless integration with machine learning (ML) libraries
+* Support 3D beam-column elements, 3D truss elements, and MITC-4 quadrilateral shell elements (with nodal, gravity body, and shell pressure loads)
+* Shape optimization, size optimization and topology optimization with differentiable spatial filters and material interpolation (`SIMP`, `RAMP`, Heaviside projection)
+* Seamless integration with machine learning (ML) libraries via a stateless JAX PyTree functional API (`jax.jit`, `jax.grad`, `jax.vmap`, Optax, Flax)
 
 ## Overview
 An overview of the package structure of JaxSSO is shown in the following figure.
 
+* **`element.py`**: Underlying mechanics and stiffness/load formulations for structural elements — MITC-4 quadrilateral shells (`Quad`), 3D frame elements (`BeamCol`), and 3D pin-jointed bars (`Truss`), including differentiable gravity body loads and normal shell pressure loads.
+* **`model.py`**: Interactive FE model builder (`Node`, `Model`) for defining geometry, elements, supports (including prescribed displacements), and external loads.
+* **`assemblemodel.py`**: Assembles the global sparse `BCOO` stiffness matrix $\boldsymbol{K}$ and total load vector $\boldsymbol{f}$, and partitions the system into the symmetric positive-definite (SPD) free-DOF equations $\boldsymbol{K}_{uu}\boldsymbol{u}_u = \boldsymbol{b}_u$ (with legacy augmented Lagrange-multiplier assembly also available).
+* **`solver.py`**: Differentiable forward linear solvers with custom adjoint VJPs for CPU and GPU — partitioned SPD **Cached SuperLU** (`SymmetricMode`, reusing the forward LU factorization in the adjoint pass), native-XLA **Jacobi-preconditioned Conjugate Gradient** (`cg`), and **Dense** (`jnp.linalg.solve`), plus legacy augmented `spsolve` / `cuSPARSE` / dense solvers.
+* **`functional.py`**: Stateless, JAX-PyTree functional core (`FEMesh`, `FEParams`, `from_model`, `from_arrays`, `fe_solve`, `strain_energy`) that separates static mesh topology from differentiable parameters for tracer-leak-free composition with `jax.jit`, `jax.grad`, `jax.value_and_grad`, `jax.vmap`, Optax, and Flax.
+* **`filters.py`**: Differentiable $O(N \cdot k)$ spatial cone kernel filters (`build_kernel_filter`, `apply_filter` via `cKDTree` + sparse `BCOO`) and topology optimization material interpolations (`simp`, `ramp`, `heaviside_projection`).
+* **`SSO_model.py` & `optimization.py`**: High-level object-oriented wrapper (`SSO_model`, `NodeParameter`, `ElementParameter`) for sensitivity analysis (`value_grad_params`) and optimization drivers (`Optimization` supporting gradient descent and NLopt SLSQP / MMA).
 
-The  `element.py` module is related to underlying mechanics and formulations of different structural elements, such as beam-columns and MITC4 shells.
+<p align="center">
+  <img src="data/images/Structure_JAX_SSO.png" alt="JaxSSO Package Architecture" width="100%">
+</p>
 
-The `model.py` module creates a finite element model to be analyzed. Users use this module to add structural elements, specify boundary conditions, and impose loads. 
+## Solver Scaling Performance
 
-The `assemblemodel.py` module assembles the linear system equations $\boldsymbol{K} \boldsymbol{u} = \boldsymbol{f}$ to be solved, where $\boldsymbol{K}$ is the global stiffness matrix, $\boldsymbol{u}$ is the solution, and $\boldsymbol{f}$ is the external load.
+JaxSSO provides partitioned SPD linear solvers (Cached SuperLU, Dense, and native-XLA Jacobi-preconditioned Conjugate Gradient) with custom adjoint VJPs for fast forward + backward automatic differentiation (`jax.value_and_grad`) on both CPU and GPU.
 
-The `solver.py` module conducts forward analysis and solves for the solution $\boldsymbol{u}$ with various solvers: dense, sparse, on CPUs or GPUs.
+<p align="center">
+  <img src="data/images/solver_scaling_showcase.png" alt="JaxSSO CPU and GPU solver scaling performance across 150 to 30,246 DOFs" width="100%">
+</p>
 
-The `SSO_model.py` module is for backward propogation/optimization. Users can specify various parameters and objective function. Derivatives are then obtained in an automated manner thanks to AD.
+Benchmarked on a curved MITC-4 shell vault (`float64`, JIT-compiled `value_and_grad` of strain energy, relative error $\le 10^{-12}$ across all solvers; **CPU**: Intel Core Ultra 9 275HX, **GPU**: NVIDIA GeForce RTX 5090 Laptop GPU):
 
-![alt text](data/images/Structure_JAX_SSO.jpg)
+* **Partitioned Sparse (Cached SuperLU)**: Best general-purpose solver at scale — solves **30,246 DOFs** forward + backward AD in **428 ms (GPU)** / **652 ms (CPU)**, achieving up to **6.9×–7.1× speedup** over the legacy augmented `spsolve` baseline by reusing the forward LU factorization (`trans='T'`) in the adjoint pass.
+* **Partitioned Dense (`jnp.linalg.solve`)**: Fastest for small systems ($\le 1{,}000$ DOFs on GPU, $\le 300$ DOFs on CPU) before $O(N^3)$ scaling takes over.
+* **Partitioned JAX CG (Jacobi, native XLA)**: 100% native XLA with zero host transfers, running ~4× faster on GPU than CPU and outperforming legacy cuSPARSE at 5k–9k DOFs.
+
+Reproduce the benchmark or regenerate the showcase plot from the saved measurements:
+```bash
+XLA_PYTHON_CLIENT_PREALLOCATE=false python benchmarks/benchmark_solvers.py --out-dir ./benchmark_out
+```
 
 ## Usage
 

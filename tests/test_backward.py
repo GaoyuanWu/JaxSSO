@@ -12,7 +12,13 @@ from JaxSSO import (
     NodeParameter,
     Optimization,
     SSO_model,
+    apply_filter,
+    build_kernel_filter,
+    fe_solve,
     from_model,
+    heaviside_projection,
+    ramp,
+    simp,
     strain_energy,
 )
 
@@ -336,3 +342,253 @@ def test_optimization_gd_and_slsqp():
     opt_sqp.set_ftol_abs(1e-12)
     x_sqp = opt_sqp.optimize(np.array([0.5, 1.5]), log=False)
     assert np.allclose(x_sqp, np.array([1.0, 1.0]), atol=1e-5)
+
+
+def _build_3d_space_truss():
+    """2-free-node 3D space truss including a Y-aligned top chord bar."""
+    m = Model()
+    # 4 pinned base supports at z=0
+    m.add_node(0, -1.5, 0.0, 0.0)
+    m.add_node(1, 1.5, 0.0, 0.0)
+    m.add_node(2, -1.5, 2.0, 0.0)
+    m.add_node(3, 1.5, 2.0, 0.0)
+    # 2 free crown nodes connected by a Y-aligned truss bar (4 -> 5)
+    m.add_node(4, 0.0, 0.0, 2.2)
+    m.add_node(5, 0.0, 2.0, 2.2)
+
+    for s in (0, 1, 2, 3):
+        m.add_support(s, [1, 1, 1, 0, 0, 0])
+
+    m.add_nodal_load(4, [350.0, -200.0, -1500.0, 0.0, 0.0, 0.0])
+    m.add_nodal_load(5, [-250.0, 400.0, -1100.0, 0.0, 0.0, 0.0])
+
+    E, A = 2.0e8, 4.0e-3
+    bars = [(0, 4), (1, 4), (2, 4), (2, 5), (3, 5), (1, 5), (4, 5)]
+    for etag, (ni, nj) in enumerate(bars):
+        m.add_truss(etag, ni, nj, E, A)
+    return m
+
+
+@pytest.mark.parametrize("which_solver", ["dense", "sparse", "cg"])
+def test_3d_truss_shape_and_area_ad(which_solver):
+    """Verify 3D Truss AD wrt nodal (X, Y, Z) and bar (E, A) across dense, sparse, and CG solvers."""
+    m = _build_3d_space_truss()
+    sso = SSO_model(m)
+
+    for nid in (4, 5):
+        for axis in (0, 1, 2):
+            sso.add_nodeparameter(NodeParameter(nid, axis))
+
+    # Optimize E (prop 0) on bar 0 and A (prop 1) on bars 0, 3, and 6 (Y-aligned chord)
+    sso.add_eleparameter(ElementParameter(0, ele_type=2, prop_type=0))
+    for etag in (0, 3, 6):
+        sso.add_eleparameter(ElementParameter(etag, ele_type=2, prop_type=1))
+
+    sso.initialize_parameters_values()
+    assert sso.n_truss_params == 4
+
+    for obj_kind in ("strain energy", "user"):
+        if obj_kind == "strain energy":
+            sso.set_objective("strain energy")
+        else:
+            sso.set_objective("user", func=lambda _s, u: 1.0e4 * jnp.sum(u[:36] ** 2))
+
+        val, ad_grad = sso.value_grad_params(which_solver=which_solver)
+        ad_np = np.asarray(ad_grad)
+        assert np.isfinite(float(val))
+        assert np.all(np.isfinite(ad_np))
+
+        base_p = np.asarray(sso.parameter_values, dtype=float)
+        for idx in range(len(base_p)):
+            step = 1e-5 * abs(base_p[idx]) if abs(base_p[idx]) > 0.0 else 1e-5
+            p_plus = base_p.copy()
+            p_minus = base_p.copy()
+            p_plus[idx] += step
+            p_minus[idx] -= step
+            f_plus = float(sso.helper_params_to_objective(jnp.asarray(p_plus), which_solver))
+            f_minus = float(sso.helper_params_to_objective(jnp.asarray(p_minus), which_solver))
+            fd = (f_plus - f_minus) / (2.0 * step)
+            assert np.isclose(ad_np[idx], fd, rtol=1e-5, atol=1e-8), (
+                f"Truss {obj_kind} ({which_solver}) param {idx}: AD={ad_np[idx]}, FD={fd}"
+            )
+
+    # Check synchronizing truss parameters back to Model
+    new_p = np.asarray(sso.parameter_values, dtype=float).copy()
+    new_p[-1] += 1.0e-3
+    sso.update_parameter(new_p)
+    sso.update_model_parameter()
+    assert np.isclose(float(m.trusses[6].A), new_p[-1])
+
+
+@pytest.mark.parametrize("which_solver", ["dense", "sparse", "cg"])
+def test_geometry_dependent_self_weight_and_quad_pressure_ad(which_solver):
+    """
+    Verify exact sensitivities when BOTH stiffness K(theta) AND external loads f(theta) depend on
+    nodal shape (changing member lengths, shell areas, and surface normals) and element sizes (A, t).
+    """
+    m = _build_curved_quad_vault()
+    # Clear fixed point loads so 100% of loading comes from geometry/size-dependent gravity & normal pressure
+    m.f.clear()
+    m.set_gravity([0.0, 0.0, -9.81])
+
+    for qtag, qd in m.quads.items():
+        qd.rho = 2400.0
+        m.add_quad_pressure(qtag, -600.0)
+
+    # Add edge BeamCol ribs with self-weight and diagonal Truss tie rods with self-weight
+    E_b, G_b = 2.0e8, 7.7e7
+    m.add_beamcol(0, 0, 1, E_b, G_b, 1.5e-4, 2.5e-4, 3.5e-4, 8.0e-3, rho=7850.0)
+    m.add_beamcol(1, 1, 2, E_b, G_b, 1.5e-4, 2.5e-4, 3.5e-4, 8.0e-3, rho=7850.0)
+    m.add_truss(0, 0, 4, 2.0e8, 3.0e-3, rho=7850.0)
+    m.add_truss(1, 8, 4, 2.0e8, 3.0e-3, rho=7850.0)
+
+    sso = SSO_model(m)
+    # Shape variables altering Quad area + surface normal AND BeamCol/Truss lengths
+    sso.add_nodeparameter(NodeParameter(4, 0))
+    sso.add_nodeparameter(NodeParameter(4, 2))
+    sso.add_nodeparameter(NodeParameter(1, 2))
+    # Sizing variables altering BOTH stiffness AND self-weight: BeamCol A (prop 5), Quad t (prop 0), Truss A (prop 1)
+    sso.add_eleparameter(ElementParameter(0, ele_type=0, prop_type=5))
+    sso.add_eleparameter(ElementParameter(0, ele_type=1, prop_type=0))
+    sso.add_eleparameter(ElementParameter(0, ele_type=2, prop_type=1))
+    sso.initialize_parameters_values()
+    sso.set_objective("strain energy")
+
+    val, ad_grad = sso.value_grad_params(which_solver=which_solver)
+    ad_np = np.asarray(ad_grad)
+    assert float(val) > 0.0
+    assert np.all(np.isfinite(ad_np))
+
+    base_p = np.asarray(sso.parameter_values, dtype=float)
+    for idx in range(len(base_p)):
+        step = 1e-5 * abs(base_p[idx]) if abs(base_p[idx]) > 0.0 else 1e-5
+        p_plus = base_p.copy()
+        p_minus = base_p.copy()
+        p_plus[idx] += step
+        p_minus[idx] -= step
+        f_plus = float(sso.helper_params_to_objective(jnp.asarray(p_plus), which_solver))
+        f_minus = float(sso.helper_params_to_objective(jnp.asarray(p_minus), which_solver))
+        fd = (f_plus - f_minus) / (2.0 * step)
+        assert np.isclose(ad_np[idx], fd, rtol=1e-5, atol=1e-8), (
+            f"Gravity/pressure ({which_solver}) param {idx}: AD={ad_np[idx]}, FD={fd}"
+        )
+
+    # Also verify PyTree sensitivities wrt densities, quad_pressures, and gravity_vec
+    mesh, params = from_model(m)
+    _, tree_grads = jax.jit(
+        jax.value_and_grad(lambda p: strain_energy(mesh, p, which_solver=which_solver))
+    )(params)
+
+    rng = np.random.default_rng(7)
+    d_press = jnp.asarray(rng.standard_normal(params.quad_pressures.shape) * 10.0)
+    d_rho_q = jnp.asarray(rng.standard_normal(params.rho_quads.shape) * 20.0)
+    d_rho_b = jnp.asarray(rng.standard_normal(params.rho_beamcols.shape) * 50.0)
+    d_rho_t = jnp.asarray(rng.standard_normal(params.rho_trusses.shape) * 50.0)
+    d_grav = jnp.asarray(rng.standard_normal(params.gravity_vec.shape) * 0.2)
+
+    ad_dir = float(
+        jnp.sum(tree_grads.quad_pressures * d_press)
+        + jnp.sum(tree_grads.rho_quads * d_rho_q)
+        + jnp.sum(tree_grads.rho_beamcols * d_rho_b)
+        + jnp.sum(tree_grads.rho_trusses * d_rho_t)
+        + jnp.sum(tree_grads.gravity_vec * d_grav)
+    )
+    eps = 1e-5
+    p_hi = params._replace(
+        quad_pressures=params.quad_pressures + eps * d_press,
+        rho_quads=params.rho_quads + eps * d_rho_q,
+        rho_beamcols=params.rho_beamcols + eps * d_rho_b,
+        rho_trusses=params.rho_trusses + eps * d_rho_t,
+        gravity_vec=params.gravity_vec + eps * d_grav,
+    )
+    p_lo = params._replace(
+        quad_pressures=params.quad_pressures - eps * d_press,
+        rho_quads=params.rho_quads - eps * d_rho_q,
+        rho_beamcols=params.rho_beamcols - eps * d_rho_b,
+        rho_trusses=params.rho_trusses - eps * d_rho_t,
+        gravity_vec=params.gravity_vec - eps * d_grav,
+    )
+    fd_dir = float(
+        strain_energy(mesh, p_hi, which_solver=which_solver)
+        - strain_energy(mesh, p_lo, which_solver=which_solver)
+    ) / (2.0 * eps)
+    assert np.isclose(ad_dir, fd_dir, rtol=1e-6)
+
+
+@pytest.mark.parametrize("which_solver", ["dense", "sparse", "cg"])
+def test_prescribed_support_displacement_ad(which_solver):
+    """Verify reverse-mode AD wrt non-zero prescribed support displacements u_known and nodal crds."""
+    m = _build_3d_space_frame()
+    # Add non-zero differential support settlement & rotation at support node 4
+    m.add_support(4, [1, 1, 1, 1, 1, 1], values=[0.01, -0.015, -0.03, 0.005, -0.004, 0.002])
+    mesh, params = from_model(m)
+
+    def combined_loss(p: FEParams):
+        u = fe_solve(mesh, p, which_solver=which_solver)
+        se = strain_energy(mesh, p, which_solver=which_solver)
+        return se + 1.0e5 * jnp.sum(u[mesh.unknown_id] ** 2)
+
+    val, grads = jax.jit(jax.value_and_grad(combined_loss))(params)
+    assert np.isfinite(float(val))
+    g_uk = np.asarray(grads.u_known)
+    assert np.all(np.isfinite(g_uk))
+
+    base_uk = np.asarray(params.u_known, dtype=float)
+    eps = 1e-6
+    for idx in range(len(base_uk)):
+        uk_plus = base_uk.copy()
+        uk_minus = base_uk.copy()
+        uk_plus[idx] += eps
+        uk_minus[idx] -= eps
+        l_plus = float(combined_loss(params._replace(u_known=jnp.asarray(uk_plus))))
+        l_minus = float(combined_loss(params._replace(u_known=jnp.asarray(uk_minus))))
+        fd = (l_plus - l_minus) / (2.0 * eps)
+        assert np.isclose(g_uk[idx], fd, rtol=1e-5, atol=1e-7), (
+            f"u_known[{idx}] ({which_solver}) AD={g_uk[idx]}, FD={fd}"
+        )
+
+
+@pytest.mark.parametrize("which_solver", ["sparse", "cg"])
+def test_topology_filter_pipeline_ad(which_solver):
+    """Verify end-to-end AD through spatial cone kernel filter -> Heaviside -> SIMP/RAMP -> FEA."""
+    m = _build_curved_quad_vault()
+    mesh, base_params = from_model(m)
+
+    q_cnct = mesh.cnct_quads
+    centroids = np.mean(np.asarray(base_params.crds)[q_cnct], axis=1)
+    W_cone = build_kernel_filter(centroids, radius=1.6)
+    W_node = build_kernel_filter(np.asarray(base_params.crds), radius=1.5)
+
+    E0 = 3.0e7
+    Emin = 3.0e2
+
+    @jax.jit
+    def filtered_compliance(rho_nodal_raw: jnp.ndarray):
+        rho_smooth = apply_filter(W_node, rho_nodal_raw)
+        rho_quad = jnp.mean(rho_smooth[q_cnct], axis=1)
+        rho_cone = apply_filter(W_cone, rho_quad)
+        rho_proj = heaviside_projection(rho_cone, beta=5.0, eta=0.5)
+        E_eff = 0.5 * simp(rho_proj, E0=E0, Emin=Emin, penalty=3.0) + 0.5 * ramp(rho_proj, E0=E0, Emin=Emin, q=3.0)
+        new_prop_quads = base_params.prop_quads.at[:, 1].set(E_eff)
+        return strain_energy(mesh, base_params._replace(prop_quads=new_prop_quads), which_solver=which_solver)
+
+    rho0 = jnp.linspace(0.25, 0.85, mesh.n_node)
+    val, ad_grad = jax.value_and_grad(filtered_compliance)(rho0)
+    ad_np = np.asarray(ad_grad)
+    assert np.isfinite(float(val))
+    assert np.all(np.isfinite(ad_np))
+
+    rho0_np = np.asarray(rho0, dtype=float)
+    eps = 1e-5
+    for idx in range(len(rho0_np)):
+        r_plus = rho0_np.copy()
+        r_minus = rho0_np.copy()
+        r_plus[idx] += eps
+        r_minus[idx] -= eps
+        fd = (float(filtered_compliance(jnp.asarray(r_plus))) - float(filtered_compliance(jnp.asarray(r_minus)))) / (
+            2.0 * eps
+        )
+        assert np.isclose(ad_np[idx], fd, rtol=1e-5, atol=1e-8), (
+            f"Filter pipeline ({which_solver}) node {idx}: AD={ad_np[idx]}, FD={fd}"
+        )
+

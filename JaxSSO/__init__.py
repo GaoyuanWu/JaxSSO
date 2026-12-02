@@ -6,11 +6,20 @@ jax.config.update("jax_enable_x64", True)
 
 __version__ = "1.0.1"
 
+from . import filters
 from .element import BeamCol, Quad, Truss
+from .filters import (
+    apply_filter,
+    build_kernel_filter,
+    heaviside_projection,
+    ramp,
+    simp,
+)
 from .functional import (
     FEMesh,
     FEParams,
     assemble_k,
+    assemble_loads,
     assemble_system,
     fe_solve,
     from_arrays,
@@ -37,7 +46,14 @@ __all__ = [
     "from_model",
     "from_arrays",
     "assemble_k",
+    "assemble_loads",
     "assemble_system",
     "fe_solve",
     "strain_energy",
+    "filters",
+    "build_kernel_filter",
+    "apply_filter",
+    "simp",
+    "ramp",
+    "heaviside_projection",
 ]
