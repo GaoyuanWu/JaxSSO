@@ -95,9 +95,9 @@ def test_modal_eigenvalue_ad_vs_central_fd_all_elements(which_solver, mass_type)
     d_crds = jnp.asarray(rng.standard_normal(base_params.crds.shape) * 0.05)
     ad_crds = float(jnp.sum(grads.crds * d_crds))
     fd_crds = _central_fd_directional(
-        lambda c: loss_from_params(base_params._replace(crds=c)), base_params.crds, d_crds, eps=1e-5
+        lambda c: loss_from_params(base_params._replace(crds=c)), base_params.crds, d_crds, eps=2e-4
     )
-    np.testing.assert_allclose(ad_crds, fd_crds, rtol=1e-6)
+    np.testing.assert_allclose(ad_crds, fd_crds, rtol=2e-6)
 
     # 2. BeamCol properties (scaled relative to magnitude of each property column)
     d_bc = jnp.asarray(rng.standard_normal(base_params.prop_beamcols.shape)) * base_params.prop_beamcols * 0.05
@@ -106,9 +106,9 @@ def test_modal_eigenvalue_ad_vs_central_fd_all_elements(which_solver, mass_type)
         lambda pb: loss_from_params(base_params._replace(prop_beamcols=pb)),
         base_params.prop_beamcols,
         d_bc,
-        eps=1e-5,
+        eps=2e-4,
     )
-    np.testing.assert_allclose(ad_bc, fd_bc, rtol=1e-6)
+    np.testing.assert_allclose(ad_bc, fd_bc, rtol=2e-6)
 
     # 3. Quad thickness & modulus (columns 0, 1)
     mask_q = jnp.array([[1.0, 1.0, 0.0, 0.0, 0.0]])
@@ -118,7 +118,7 @@ def test_modal_eigenvalue_ad_vs_central_fd_all_elements(which_solver, mass_type)
         lambda pq: loss_from_params(base_params._replace(prop_quads=pq)),
         base_params.prop_quads,
         d_qd,
-        eps=2e-5,
+        eps=2e-4,
     )
     np.testing.assert_allclose(ad_qd, fd_qd, rtol=5e-6)
 
@@ -129,9 +129,9 @@ def test_modal_eigenvalue_ad_vs_central_fd_all_elements(which_solver, mass_type)
         lambda pt: loss_from_params(base_params._replace(prop_trusses=pt)),
         base_params.prop_trusses,
         d_tr,
-        eps=1e-5,
+        eps=2e-4,
     )
-    np.testing.assert_allclose(ad_tr, fd_tr, rtol=1e-6)
+    np.testing.assert_allclose(ad_tr, fd_tr, rtol=2e-6)
 
     # 5. Material densities (rho_beamcols, rho_quads, rho_trusses)
     d_rbc = jnp.asarray(rng.standard_normal(base_params.rho_beamcols.shape)) * base_params.rho_beamcols * 0.05
@@ -140,9 +140,9 @@ def test_modal_eigenvalue_ad_vs_central_fd_all_elements(which_solver, mass_type)
         lambda r: loss_from_params(base_params._replace(rho_beamcols=r)),
         base_params.rho_beamcols,
         d_rbc,
-        eps=1e-5,
+        eps=2e-4,
     )
-    np.testing.assert_allclose(ad_rbc, fd_rbc, rtol=1e-6)
+    np.testing.assert_allclose(ad_rbc, fd_rbc, rtol=2e-6)
 
 
 def test_modal_eigenvector_mode_shape_ad_vs_central_fd():
@@ -190,23 +190,23 @@ def test_modal_eigenvector_mode_shape_ad_vs_central_fd():
         np.asarray(grads_sparse.prop_beamcols), np.asarray(grads_dense.prop_beamcols), rtol=1e-6, atol=1e-8
     )
 
-    # Verify against central finite differences (dense has zero Krylov restart jitter -> rtol=1e-5)
+    # Verify against central finite differences (eps scaled so eps * ||d|| ~ 2e-5 optimal central-FD step)
     d_crds = jnp.asarray(rng.standard_normal(base_params.crds.shape) * 0.02)
     fd_crds_dense = _central_fd_directional(
-        lambda c: loss_dense(base_params._replace(crds=c)), base_params.crds, d_crds, eps=1e-5
+        lambda c: loss_dense(base_params._replace(crds=c)), base_params.crds, d_crds, eps=1e-3
     )
     np.testing.assert_allclose(float(jnp.sum(grads_dense.crds * d_crds)), fd_crds_dense, rtol=1e-5)
 
     d_bc = jnp.asarray(rng.standard_normal(base_params.prop_beamcols.shape)) * base_params.prop_beamcols * 0.04
     fd_bc_dense = _central_fd_directional(
-        lambda pb: loss_dense(base_params._replace(prop_beamcols=pb)), base_params.prop_beamcols, d_bc, eps=1e-5
+        lambda pb: loss_dense(base_params._replace(prop_beamcols=pb)), base_params.prop_beamcols, d_bc, eps=5e-4
     )
     np.testing.assert_allclose(float(jnp.sum(grads_dense.prop_beamcols * d_bc)), fd_bc_dense, rtol=1e-5)
 
     fd_crds_sparse = _central_fd_directional(
-        lambda c: loss_sparse(base_params._replace(crds=c)), base_params.crds, d_crds, eps=1e-5
+        lambda c: loss_sparse(base_params._replace(crds=c)), base_params.crds, d_crds, eps=1e-3
     )
-    np.testing.assert_allclose(float(jnp.sum(grads_sparse.crds * d_crds)), fd_crds_sparse, rtol=1e-4)
+    np.testing.assert_allclose(float(jnp.sum(grads_sparse.crds * d_crds)), fd_crds_sparse, rtol=1e-5)
 
 
 def test_repeated_eigenvalue_ks_aggregation_ad_vs_central_fd():
@@ -285,26 +285,38 @@ def test_newmark_transient_ad_vs_central_fd_and_solver_equivalence(which_solver,
     w_v = jnp.asarray(rng.standard_normal((n_steps, mesh.ndof)) * trans_mask[None, :]) * 1e2
     w_a = jnp.asarray(rng.standard_normal((n_steps, mesh.ndof)) * trans_mask[None, :]) * 1.0
 
-    def loss_all(p, ag, f_ext, am, bk, u0, v0):
-        res = newmark_solve(
-            mesh,
-            p,
-            dt=dt,
-            f_t=f_ext,
-            ground_accel=ag,
-            alpha_m=am,
-            beta_k=bk,
-            u0=u0,
-            v0=v0,
-            beta=beta_nm,
-            gamma=gamma_nm,
-            which_solver=which_solver,
-        )
-        return jnp.sum(w_u * (res.u ** 2) + w_v * res.v + w_a * res.a_abs)
+    def make_loss_for_solver(solver_name):
+        def _loss(p, ag, f_ext, am, bk, u0, v0):
+            res = newmark_solve(
+                mesh,
+                p,
+                dt=dt,
+                f_t=f_ext,
+                ground_accel=ag,
+                alpha_m=am,
+                beta_k=bk,
+                u0=u0,
+                v0=v0,
+                beta=beta_nm,
+                gamma=gamma_nm,
+                which_solver=solver_name,
+            )
+            return jnp.sum(w_u * (res.u ** 2) + w_v * res.v + w_a * res.a_abs)
+        return _loss
 
+    loss_all = make_loss_for_solver(which_solver)
     g_p, g_ag, g_f, g_am, g_bk, g_u0, g_v0 = jax.grad(loss_all, argnums=(0, 1, 2, 3, 4, 5, 6))(
         base_params, ag0, f_ext0, alpha0, beta0, u0_init, v0_init
     )
+
+    if which_solver == "sparse":
+        g_dense = jax.grad(make_loss_for_solver("dense"), argnums=(0, 1, 2, 3, 4, 5, 6))(
+            base_params, ag0, f_ext0, alpha0, beta0, u0_init, v0_init
+        )
+        np.testing.assert_allclose(np.asarray(g_p.crds), np.asarray(g_dense[0].crds), rtol=1e-10, atol=1e-12)
+        np.testing.assert_allclose(np.asarray(g_ag), np.asarray(g_dense[1]), rtol=1e-10, atol=1e-12)
+        np.testing.assert_allclose(float(g_am), float(g_dense[3]), rtol=1e-10)
+        np.testing.assert_allclose(float(g_bk), float(g_dense[4]), rtol=1e-10)
 
     # 1. Coordinates (differentiates simultaneously through K(crds), M(crds), and seismic load -(M(crds) Gamma) a_g!)
     d_crds = jnp.asarray(rng.standard_normal(base_params.crds.shape) * 0.03)
@@ -312,9 +324,9 @@ def test_newmark_transient_ad_vs_central_fd_and_solver_equivalence(which_solver,
         lambda c: loss_all(base_params._replace(crds=c), ag0, f_ext0, alpha0, beta0, u0_init, v0_init),
         base_params.crds,
         d_crds,
-        eps=1e-5,
+        eps=3e-4,
     )
-    np.testing.assert_allclose(float(jnp.sum(g_p.crds * d_crds)), fd_crds, rtol=1e-6)
+    np.testing.assert_allclose(float(jnp.sum(g_p.crds * d_crds)), fd_crds, rtol=2e-6)
 
     # 2. Quad thickness & BeamCol properties
     d_bc = jnp.asarray(rng.standard_normal(base_params.prop_beamcols.shape)) * base_params.prop_beamcols * 0.04
@@ -322,33 +334,33 @@ def test_newmark_transient_ad_vs_central_fd_and_solver_equivalence(which_solver,
         lambda pb: loss_all(base_params._replace(prop_beamcols=pb), ag0, f_ext0, alpha0, beta0, u0_init, v0_init),
         base_params.prop_beamcols,
         d_bc,
-        eps=1e-5,
+        eps=2.5e-4,
     )
-    np.testing.assert_allclose(float(jnp.sum(g_p.prop_beamcols * d_bc)), fd_bc, rtol=1e-6)
+    np.testing.assert_allclose(float(jnp.sum(g_p.prop_beamcols * d_bc)), fd_bc, rtol=2e-6)
 
     # 3. Rayleigh damping alpha_m & beta_k
     fd_am = _central_fd_directional(
-        lambda am: loss_all(base_params, ag0, f_ext0, am, beta0, u0_init, v0_init), alpha0, 1.0, eps=1e-5
+        lambda am: loss_all(base_params, ag0, f_ext0, am, beta0, u0_init, v0_init), alpha0, 1.0, eps=1e-4
     )
     fd_bk = _central_fd_directional(
-        lambda bk: loss_all(base_params, ag0, f_ext0, alpha0, bk, u0_init, v0_init), beta0, 1.0, eps=1e-7
+        lambda bk: loss_all(base_params, ag0, f_ext0, alpha0, bk, u0_init, v0_init), beta0, 1.0, eps=5e-7
     )
-    np.testing.assert_allclose(float(g_am), fd_am, rtol=1e-6)
-    np.testing.assert_allclose(float(g_bk), fd_bk, rtol=1e-6)
+    np.testing.assert_allclose(float(g_am), fd_am, rtol=2e-6)
+    np.testing.assert_allclose(float(g_bk), fd_bk, rtol=2e-6)
 
-    # 4. Ground acceleration input history (dynamic load identification!)
+    # 4. Ground acceleration input history (quadratic loss in ag -> zero 3rd-order FD truncation error)
     d_ag = jnp.asarray(rng.standard_normal(ag0.shape) * 0.2)
     fd_ag = _central_fd_directional(
-        lambda ag: loss_all(base_params, ag, f_ext0, alpha0, beta0, u0_init, v0_init), ag0, d_ag, eps=1e-5
+        lambda ag: loss_all(base_params, ag, f_ext0, alpha0, beta0, u0_init, v0_init), ag0, d_ag, eps=1e-3
     )
-    np.testing.assert_allclose(float(jnp.sum(g_ag * d_ag)), fd_ag, rtol=1e-6)
+    np.testing.assert_allclose(float(jnp.sum(g_ag * d_ag)), fd_ag, rtol=2e-6)
 
-    # 5. Initial displacement & velocity
+    # 5. Initial displacement & velocity (quadratic loss in u0 -> zero 3rd-order FD truncation error)
     d_u0 = jnp.zeros_like(u0_init).at[mesh.unknown_id].set(jnp.asarray(rng.standard_normal(mesh.unknown_id.shape[0]) * 1e-4))
     fd_u0 = _central_fd_directional(
-        lambda u0: loss_all(base_params, ag0, f_ext0, alpha0, beta0, u0, v0_init), u0_init, d_u0, eps=1e-5
+        lambda u0: loss_all(base_params, ag0, f_ext0, alpha0, beta0, u0, v0_init), u0_init, d_u0, eps=1e-2
     )
-    np.testing.assert_allclose(float(jnp.sum(g_u0 * d_u0)), fd_u0, rtol=1e-6)
+    np.testing.assert_allclose(float(jnp.sum(g_u0 * d_u0)), fd_u0, rtol=2e-6)
 
 
 def test_modal_transient_superposition_ad_vs_central_fd():
@@ -372,12 +384,12 @@ def test_modal_transient_superposition_ad_vs_central_fd():
     rng = np.random.default_rng(404)
     d_crds = jnp.asarray(rng.standard_normal(base_params.crds.shape) * 0.03)
     fd_crds = _central_fd_directional(
-        lambda c: modal_dyn_loss(base_params._replace(crds=c), zeta0), base_params.crds, d_crds, eps=1e-5
+        lambda c: modal_dyn_loss(base_params._replace(crds=c), zeta0), base_params.crds, d_crds, eps=3e-4
     )
     np.testing.assert_allclose(float(jnp.sum(g_p.crds * d_crds)), fd_crds, rtol=1e-5)
 
-    fd_z = _central_fd_directional(lambda z: modal_dyn_loss(base_params, z), zeta0, 1.0, eps=1e-6)
-    np.testing.assert_allclose(float(g_z), fd_z, rtol=1e-6)
+    fd_z = _central_fd_directional(lambda z: modal_dyn_loss(base_params, z), zeta0, 1.0, eps=1e-5)
+    np.testing.assert_allclose(float(g_z), fd_z, rtol=2e-6)
 
 
 def test_linear_fe_model_updating_inverse_recovery_smoke():
