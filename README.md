@@ -101,6 +101,8 @@ The project provides you with interactive examples with Google Colab for quick s
 
 * [3D arch bridge earthquake shaking, FE model updating & seismic optimization (`JaxSSO.dynamics`)](https://colab.research.google.com/github/GaoyuanWu/JaxSSO/blob/main/Examples/Bridge_Seismic_Dynamics.ipynb): modal decomposition vs. Newmark-$\beta$ under 3D seismic base excitation, inverse stiffness/damping identification from sparse noisy sensors, and 3D basket-handle arch seismic optimization.
 
+![3D arch bridge earthquake shaking and differentiable seismic optimization](data/animations/jaxsso_vii_bridge_seismic_dynamics.webp)
+
 
 ## Cite us
 Please star, share our project with others and/or cite us if you find our work interesting and helpful.
