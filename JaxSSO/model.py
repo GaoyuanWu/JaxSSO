@@ -49,9 +49,12 @@ class Model():
         self.known_indices = [] #Storing the indices of the known dofs
         self.prescribed_dofs = {} # optional non-zero prescribed displacements {global_dof: value}
         self.f = {} #nodal loads
+        self.nodal_mass_dict = {} # optional concentrated nodal masses {nodeTag: [mx, my, mz, Irx, Iry, Irz]}
         self.gravity = None # optional global gravity acceleration vector [gx, gy, gz]
         self.quad_surface_pressures = {} # optional normal surface pressures {quad_eleTag: pressure}
         self.u = None # FE results
+        self.modal_result = None
+        self.transient_result = None
         self._is_ready = False
 
     def add_node(self, nodeTag:int, X:float, Y:float, Z:float):
@@ -177,6 +180,24 @@ class Model():
         '''
         self.f[int(nodeTag)] = nodal_load
         self._is_ready = False
+
+    def add_nodal_mass(self, nodeTag: int, nodal_mass):
+        """
+        Add concentrated mass / rotary inertia at `nodeTag`.
+        Accepts a scalar translational mass `m` (`[m, m, m, 0, 0, 0]`), a 3-sequence `[mx, my, mz]`,
+        or a 6-sequence `[mx, my, mz, Irx, Iry, Irz]`.
+        """
+        arr = np.asarray(nodal_mass, dtype=float).ravel()
+        if arr.size == 1:
+            m6 = [float(arr[0]), float(arr[0]), float(arr[0]), 0.0, 0.0, 0.0]
+        elif arr.size == 3:
+            m6 = [float(arr[0]), float(arr[1]), float(arr[2]), 0.0, 0.0, 0.0]
+        elif arr.size == 6:
+            m6 = [float(x) for x in arr]
+        else:
+            raise ValueError(f"nodal_mass must have length 1, 3, or 6, got {arr.size}.")
+        self.nodal_mass_dict[int(nodeTag)] = m6
+        self._is_ready = False
     
     #-------------------------------------------------------------------------------
     # Warm up the model using 'model_ready' to 'freeze' the model ready for analysis
@@ -228,7 +249,8 @@ class Model():
         self.rho_quads = self.get_quads_rho()
         self.quad_pressures = self.get_quads_pressure()
 
-        #Gravity
+        #Concentrated nodal masses & Gravity
+        self.nodal_masses = self.get_nodal_masses()
         self.gravity_vec = None if self.gravity is None else jnp.asarray(self.gravity, dtype=float)
         self._is_ready = True
 
@@ -363,6 +385,15 @@ class Model():
         sorted_keys = sorted(self.quads.keys())
         press = np.array([self.quad_surface_pressures.get(k, 0.0) for k in sorted_keys], dtype=float)
         return jnp.asarray(press) if np.any(press != 0.0) else None
+
+    def get_nodal_masses(self):
+        if not self.nodes or not self.nodal_mass_dict:
+            return None
+        dof = self.get_dofs()
+        masses = np.zeros(dof, dtype=float)
+        for node, m6 in self.nodal_mass_dict.items():
+            masses[int(node) * 6 : int(node) * 6 + 6] = m6
+        return jnp.asarray(masses) if np.any(masses != 0.0) else None
     
     def select_solver(self, which_solver, enforce_scipy_sparse=True, bc_method='partitioned'):
         '''
@@ -426,3 +457,48 @@ class Model():
             return 0.5 * jnp.dot(self.u, assemblemodel.sparse_matvec(K_bcoo, self.u))
         else:
             print("Model has not been analyzed yet.")
+
+    def modal_analysis(self, n_modes: int = 6, mass_type: str = "consistent", which_solver: str = "sparse"):
+        """Compute the lowest `n_modes` natural frequencies and mode shapes, storing `self.modal_result`."""
+        from . import dynamics, functional
+
+        mesh, params = functional.from_model(self)
+        self.modal_result = dynamics.modal_solve(
+            mesh, params, n_modes=n_modes, mass_type=mass_type, which_solver=which_solver
+        )
+        return self.modal_result
+
+    def transient_solve(
+        self,
+        dt: float,
+        f_t=None,
+        ground_accel=None,
+        alpha_m: float = 0.0,
+        beta_k: float = 0.0,
+        u0=None,
+        v0=None,
+        mass_type: str = "consistent",
+        beta: float = 0.25,
+        gamma: float = 0.5,
+        which_solver: str = "sparse",
+    ):
+        """Run Newmark-beta transient dynamic integration, storing and returning `self.transient_result`."""
+        from . import dynamics, functional
+
+        mesh, params = functional.from_model(self)
+        self.transient_result = dynamics.newmark_solve(
+            mesh,
+            params,
+            dt=dt,
+            f_t=f_t,
+            ground_accel=ground_accel,
+            alpha_m=alpha_m,
+            beta_k=beta_k,
+            u0=u0,
+            v0=v0,
+            mass_type=mass_type,
+            beta=beta,
+            gamma=gamma,
+            which_solver=which_solver,
+        )
+        return self.transient_result

@@ -293,6 +293,30 @@ def sparse_matvec(K_bcoo: sparse.BCOO, x: jnp.ndarray) -> jnp.ndarray:
     return jnp.zeros((K_bcoo.shape[0],), dtype=x.dtype).at[rows].add(K_bcoo.data * x[cols])
 
 
+def partition_matrix(
+    A_bcoo: sparse.BCOO,
+    unknown_id: np.ndarray,
+    dof_to_free: np.ndarray,
+) -> sparse.BCOO:
+    """
+    Extract free-DOF submatrix `A_uu` of shape `(n_free, n_free)` from global `A_bcoo`
+    in O(nnz) time with static BCOO array shapes for JAX `jit` and `vmap`.
+    """
+    n_free = int(unknown_id.shape[0])
+    if n_free == 0:
+        return sparse.BCOO(
+            (jnp.zeros((0,), dtype=A_bcoo.data.dtype), jnp.zeros((0, 2), dtype=jnp.int32)),
+            shape=(0, 0),
+        )
+    dof_map = jnp.asarray(dof_to_free, dtype=jnp.int32)
+    fr = dof_map[A_bcoo.indices[:, 0]]
+    fc = dof_map[A_bcoo.indices[:, 1]]
+    is_uu = (fr >= 0) & (fc >= 0)
+    data_uu = jnp.where(is_uu, A_bcoo.data, 0.0)
+    idx_uu = jnp.where(is_uu[:, None], jnp.stack([fr, fc], axis=1), 0)
+    return sparse.BCOO((data_uu, idx_uu), shape=(n_free, n_free))
+
+
 def partition_system(
     K_bcoo: sparse.BCOO,
     loads: jnp.ndarray,
@@ -307,22 +331,9 @@ def partition_system(
     """
     ndof = K_bcoo.shape[0]
     n_free = int(unknown_id.shape[0])
-
+    K_uu = partition_matrix(K_bcoo, unknown_id, dof_to_free)
     if n_free == 0:
-        empty_k = sparse.BCOO(
-            (jnp.zeros((0,), dtype=K_bcoo.data.dtype), jnp.zeros((0, 2), dtype=jnp.int32)),
-            shape=(0, 0),
-        )
-        return empty_k, jnp.zeros((0,), dtype=loads.dtype)
-
-    dof_map = jnp.asarray(dof_to_free, dtype=jnp.int32)
-    fr = dof_map[K_bcoo.indices[:, 0]]
-    fc = dof_map[K_bcoo.indices[:, 1]]
-    is_uu = (fr >= 0) & (fc >= 0)
-
-    data_uu = jnp.where(is_uu, K_bcoo.data, 0.0)
-    idx_uu = jnp.where(is_uu[:, None], jnp.stack([fr, fc], axis=1), 0)
-    K_uu = sparse.BCOO((data_uu, idx_uu), shape=(n_free, n_free))
+        return K_uu, jnp.zeros((0,), dtype=loads.dtype)
 
     if u_known is not None and known_id.shape[0] > 0:
         u_bar = jnp.zeros((ndof,), dtype=loads.dtype).at[known_id].set(jnp.asarray(u_known, dtype=loads.dtype))
@@ -483,5 +494,144 @@ def model_f_aug(model, K_bcoo=None):
     loads = model_total_loads(model)
     u_known = getattr(model, "u_known", None)
     return f_aug_func(loads, model.known_id, u_known=u_known, K_bcoo=K_bcoo)
+
+
+def _normalize_nodal_masses(nodal_masses, ndof: int, dtype) -> jnp.ndarray:
+    """
+    Normalize nodal mass specification to a 1D diagonal vector of shape `(ndof,)`:
+    - `(ndof,)` or `(n_node, 6)`: per-DOF `[mx, my, mz, Irx, Iry, Irz]`
+    - `(n_node, 3)`: per-node translational `[mx, my, mz]` (zero added rotary inertia)
+    - `(n_node,)`: per-node isotropic translational mass `m` on `(ux, uy, uz)`
+    """
+    n_node = ndof // 6
+    m_arr = jnp.asarray(nodal_masses, dtype=dtype)
+    if m_arr.shape == (ndof,):
+        return m_arr
+    if m_arr.shape == (n_node, 6):
+        return m_arr.reshape(ndof)
+    if m_arr.shape == (n_node, 3):
+        zeros_rot = jnp.zeros((n_node, 3), dtype=dtype)
+        return jnp.hstack((m_arr, zeros_rot)).reshape(ndof)
+    if m_arr.shape == (n_node,):
+        trans = jnp.repeat(m_arr[:, None], 3, axis=1)
+        zeros_rot = jnp.zeros((n_node, 3), dtype=dtype)
+        return jnp.hstack((trans, zeros_rot)).reshape(ndof)
+    raise ValueError(
+        f"Invalid nodal_masses shape {m_arr.shape} for ndof={ndof} (n_node={n_node}). "
+        "Expected (ndof,), (n_node, 6), (n_node, 3), or (n_node,)."
+    )
+
+
+def M_func(
+    node_crds,
+    ndof: int,
+    n_beamcol: int = 0,
+    cnct_beamcols=None,
+    prop_beamcols=None,
+    rho_beamcols=None,
+    n_quad: int = 0,
+    cnct_quads=None,
+    prop_quads=None,
+    rho_quads=None,
+    n_truss: int = 0,
+    cnct_trusses=None,
+    prop_trusses=None,
+    rho_trusses=None,
+    nodal_masses=None,
+    mass_type: str = "consistent",
+) -> sparse.BCOO:
+    """
+    Assemble the unaugmented global mass matrix `M(crds, props, rhos)` in `sparse.BCOO` format.
+    Supports `mass_type='consistent'` and `mass_type='lumped'` across `BeamCol`, `Quad`, `Truss`,
+    plus optional concentrated `nodal_masses`.
+    """
+    if mass_type not in ("consistent", "lumped"):
+        raise ValueError(f"Unknown mass_type '{mass_type}'. Expected 'consistent' or 'lumped'.")
+
+    data_parts = [jnp.array([0.0], dtype=node_crds.dtype)]
+    idx_parts = [jnp.array([[0, 0]], dtype=jnp.int32)]
+
+    if n_beamcol > 0 and cnct_beamcols is not None and prop_beamcols is not None and rho_beamcols is not None:
+        m_bc = BeamCol.M_beamcol(
+            node_crds,
+            prop_beamcols,
+            jnp.asarray(rho_beamcols, dtype=node_crds.dtype),
+            cnct_beamcols,
+            ndof,
+            mass_type,
+        )
+        data_parts.append(m_bc.data)
+        idx_parts.append(m_bc.indices)
+
+    if n_quad > 0 and cnct_quads is not None and prop_quads is not None and rho_quads is not None:
+        m_qd = Quad.M_quad(
+            node_crds,
+            prop_quads,
+            jnp.asarray(rho_quads, dtype=node_crds.dtype),
+            cnct_quads,
+            ndof,
+            mass_type,
+        )
+        data_parts.append(m_qd.data)
+        idx_parts.append(m_qd.indices)
+
+    if n_truss > 0 and cnct_trusses is not None and prop_trusses is not None and rho_trusses is not None:
+        m_tr = Truss.M_truss(
+            node_crds,
+            prop_trusses,
+            jnp.asarray(rho_trusses, dtype=node_crds.dtype),
+            cnct_trusses,
+            ndof,
+            mass_type,
+        )
+        data_parts.append(m_tr.data)
+        idx_parts.append(m_tr.indices)
+
+    if nodal_masses is not None:
+        diag_m = _normalize_nodal_masses(nodal_masses, ndof, node_crds.dtype)
+        dof_arange = jnp.arange(ndof, dtype=jnp.int32)
+        diag_idx = jnp.stack([dof_arange, dof_arange], axis=1)
+        data_parts.append(diag_m)
+        idx_parts.append(diag_idx)
+
+    return sparse.BCOO(
+        (jnp.concatenate(data_parts, axis=0), jnp.concatenate(idx_parts, axis=0)),
+        shape=(ndof, ndof),
+    )
+
+
+def seismic_influence_matrix(ndof: int, dtype=jnp.float64) -> jnp.ndarray:
+    """
+    Return the `(ndof, 3)` rigid-body ground-translation influence matrix `Gamma`
+    mapping 3D ground motion `[ug_x, ug_y, ug_z]` to global nodal DOFs.
+    """
+    n_node = ndof // 6
+    gamma_node = jnp.zeros((6, 3), dtype=dtype).at[0:3, 0:3].set(jnp.eye(3, dtype=dtype))
+    return jnp.tile(gamma_node, (n_node, 1))
+
+
+def model_M(model, mass_type: str = "consistent") -> sparse.BCOO:
+    """Given a prepared `Model`, return the unaugmented global mass matrix in `BCOO` format."""
+    if not getattr(model, "_is_ready", False):
+        model.model_ready()
+    return M_func(
+        model.crds,
+        model.ndof,
+        n_beamcol=model.n_beamcol,
+        cnct_beamcols=model.cnct_beamcols,
+        prop_beamcols=model.prop_beamcols,
+        rho_beamcols=getattr(model, "rho_beamcols", None),
+        n_quad=model.n_quad,
+        cnct_quads=model.cnct_quads,
+        prop_quads=model.prop_quads,
+        rho_quads=getattr(model, "rho_quads", None),
+        n_truss=getattr(model, "n_truss", 0),
+        cnct_trusses=getattr(model, "cnct_trusses", None),
+        prop_trusses=getattr(model, "prop_trusses", None),
+        rho_trusses=getattr(model, "rho_trusses", None),
+        nodal_masses=getattr(model, "nodal_masses", None),
+        mass_type=mass_type,
+    )
+
 
 

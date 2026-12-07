@@ -223,6 +223,7 @@ class FEParams(NamedTuple):
     rho_trusses: Optional[jnp.ndarray] = None
     quad_pressures: Optional[jnp.ndarray] = None
     gravity_vec: Optional[jnp.ndarray] = None
+    nodal_masses: Optional[jnp.ndarray] = None
 
 
 def from_model(model) -> Tuple[FEMesh, FEParams]:
@@ -257,6 +258,7 @@ def from_model(model) -> Tuple[FEMesh, FEParams]:
         rho_trusses=getattr(model, "rho_trusses", None),
         quad_pressures=getattr(model, "quad_pressures", None),
         gravity_vec=getattr(model, "gravity_vec", None),
+        nodal_masses=getattr(model, "nodal_masses", None),
     )
     return mesh, params
 
@@ -299,6 +301,7 @@ def from_arrays(
     quad_pressures=None,
     gravity_vec=None,
     auto_lock_truss_rotations: bool = True,
+    nodal_masses=None,
 ) -> Tuple[FEMesh, FEParams]:
     """Vectorized constructor building `(FEMesh, FEParams)` directly from arrays without loops."""
     crds_arr = jnp.asarray(crds, dtype=float)
@@ -370,6 +373,7 @@ def from_arrays(
         rho_trusses=None if rho_trusses is None else jnp.asarray(rho_trusses, dtype=float),
         quad_pressures=None if quad_pressures is None else jnp.asarray(quad_pressures, dtype=float),
         gravity_vec=None if gravity_vec is None else jnp.asarray(gravity_vec, dtype=float),
+        nodal_masses=None if nodal_masses is None else jnp.asarray(nodal_masses, dtype=float),
     )
     return mesh, params
 
@@ -414,6 +418,29 @@ def assemble_k(mesh: FEMesh, params: FEParams):
         cnct_trusses=mesh.cnct_trusses,
         prop_trusses=params.prop_trusses,
     )
+
+
+def assemble_m(mesh: FEMesh, params: FEParams, mass_type: str = "consistent"):
+    """Assemble the unaugmented global mass matrix in `BCOO` sparse format (`consistent` or `lumped`)."""
+    return assemblemodel.M_func(
+        params.crds,
+        mesh.ndof,
+        n_beamcol=mesh.n_beamcol,
+        cnct_beamcols=mesh.cnct_beamcols,
+        prop_beamcols=params.prop_beamcols,
+        rho_beamcols=params.rho_beamcols,
+        n_quad=mesh.n_quad,
+        cnct_quads=mesh.cnct_quads,
+        prop_quads=params.prop_quads,
+        rho_quads=params.rho_quads,
+        n_truss=mesh.n_truss,
+        cnct_trusses=mesh.cnct_trusses,
+        prop_trusses=params.prop_trusses,
+        rho_trusses=params.rho_trusses,
+        nodal_masses=params.nodal_masses,
+        mass_type=mass_type,
+    )
+
 
 
 def assemble_loads(mesh: FEMesh, params: FEParams) -> jnp.ndarray:

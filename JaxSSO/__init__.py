@@ -6,7 +6,21 @@ jax.config.update("jax_enable_x64", True)
 
 __version__ = "1.0.1"
 
-from . import filters
+from . import dynamics, filters
+from .dynamics import (
+    ModalResult,
+    TransientResult,
+    ks_min_eigenvalue,
+    modal_participation,
+    modal_solve,
+    modal_solve_free,
+    modal_transient_solve,
+    newmark_solve,
+    newmark_solve_free,
+    rayleigh_coefficients,
+    rayleigh_damping,
+    seismic_loads,
+)
 from .element import BeamCol, Quad, Truss
 from .filters import (
     apply_filter,
@@ -20,6 +34,7 @@ from .functional import (
     FEParams,
     assemble_k,
     assemble_loads,
+    assemble_m,
     assemble_system,
     fe_solve,
     from_arrays,
@@ -46,6 +61,7 @@ __all__ = [
     "from_model",
     "from_arrays",
     "assemble_k",
+    "assemble_m",
     "assemble_loads",
     "assemble_system",
     "fe_solve",
@@ -56,4 +72,18 @@ __all__ = [
     "simp",
     "ramp",
     "heaviside_projection",
+    "dynamics",
+    "ModalResult",
+    "TransientResult",
+    "modal_solve",
+    "modal_solve_free",
+    "modal_participation",
+    "newmark_solve",
+    "newmark_solve_free",
+    "modal_transient_solve",
+    "rayleigh_coefficients",
+    "rayleigh_damping",
+    "seismic_loads",
+    "ks_min_eigenvalue",
 ]
+
