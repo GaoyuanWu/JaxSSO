@@ -419,6 +419,72 @@ class BeamCol():
         dof_idx = jnp.hstack((i_tags[:, None] * 6 + offsets[None, :], j_tags[:, None] * 6 + offsets[None, :]))
         return jnp.zeros((ndof,), dtype=node_crds.dtype).at[dof_idx.ravel()].add(f_ele.ravel())
 
+    @staticmethod
+    def M_local(crds, Iy, Iz, A, rho, mass_type="consistent"):
+        """
+        Return 12x12 local mass matrix of a 3D Euler-Bernoulli beam-column element.
+        Supports `mass_type='consistent'` (Przemieniecki) and `mass_type='lumped'` (HRZ diagonal lumping),
+        using geometric polar inertia `Ip = Iy + Iz` for torsional inertia and matching `K_local` sign conventions.
+        """
+        if mass_type not in ("consistent", "lumped"):
+            raise ValueError(f"Unknown mass_type '{mass_type}'. Expected 'consistent' or 'lumped'.")
+        x1, y1, z1, x2, y2, z2 = crds
+        L = _safe_norm(jnp.array([x2 - x1, y2 - y1, z2 - z1]))
+        m_tot = rho * A * L
+        Ip = Iy + Iz
+
+        if mass_type == "lumped":
+            m_tr = 0.5 * m_tot
+            m_tor = 0.5 * rho * Ip * L
+            m_rot = m_tot * (L ** 2) / 78.0
+            diag = jnp.array(
+                [m_tr, m_tr, m_tr, m_tor, m_rot, m_rot, m_tr, m_tr, m_tr, m_tor, m_rot, m_rot],
+                dtype=crds.dtype,
+            )
+            return jnp.diag(diag)
+
+        c = m_tot / 420.0
+        mt = rho * Ip * L / 6.0
+        z = jnp.array(0.0, dtype=crds.dtype)
+        L2 = L * L
+        m = jnp.array([
+            [140.0 * c, z, z, z, z, z, 70.0 * c, z, z, z, z, z],
+            [z, 156.0 * c, z, z, z, 22.0 * L * c, z, 54.0 * c, z, z, z, -13.0 * L * c],
+            [z, z, 156.0 * c, z, -22.0 * L * c, z, z, z, 54.0 * c, z, 13.0 * L * c, z],
+            [z, z, z, 2.0 * mt, z, z, z, z, z, mt, z, z],
+            [z, z, -22.0 * L * c, z, 4.0 * L2 * c, z, z, z, -13.0 * L * c, z, -3.0 * L2 * c, z],
+            [z, 22.0 * L * c, z, z, z, 4.0 * L2 * c, z, 13.0 * L * c, z, z, z, -3.0 * L2 * c],
+            [70.0 * c, z, z, z, z, z, 140.0 * c, z, z, z, z, z],
+            [z, 54.0 * c, z, z, z, 13.0 * L * c, z, 156.0 * c, z, z, z, -22.0 * L * c],
+            [z, z, 54.0 * c, z, -13.0 * L * c, z, z, z, 156.0 * c, z, 22.0 * L * c, z],
+            [z, z, z, mt, z, z, z, z, z, 2.0 * mt, z, z],
+            [z, z, 13.0 * L * c, z, -3.0 * L2 * c, z, z, z, 22.0 * L * c, z, 4.0 * L2 * c, z],
+            [z, -13.0 * L * c, z, z, z, -3.0 * L2 * c, z, -22.0 * L * c, z, z, z, 4.0 * L2 * c],
+        ], dtype=crds.dtype)
+        return m
+
+    @staticmethod
+    def element_M_beamcol(crds, Iy, Iz, A, rho, mass_type="consistent"):
+        """Return 12x12 global mass matrix of a 3D beam-column element."""
+        ele_M_local = BeamCol.M_local(crds, Iy, Iz, A, rho, mass_type=mass_type)
+        ele_T = BeamCol.T(crds)
+        return ele_T.T @ ele_M_local @ ele_T
+
+    @staticmethod
+    @partial(jit, static_argnums=(4, 5))
+    def M_beamcol(node_crds, prop, rhos, cnct, ndof, mass_type="consistent"):
+        """Return global mass matrix contribution of all BeamCol elements in sparse BCOO format."""
+        Iys = prop[:, 2]
+        Izs = prop[:, 3]
+        As = prop[:, 5]
+        i_nodeTags = jnp.asarray(cnct[:, 0], dtype=jnp.int32)
+        j_nodeTags = jnp.asarray(cnct[:, 1], dtype=jnp.int32)
+        e_crds = jnp.hstack((node_crds[i_nodeTags, :], node_crds[j_nodeTags, :]))
+        elem_fn = partial(BeamCol.element_M_beamcol, mass_type=mass_type)
+        data = vmap(elem_fn)(e_crds, Iys, Izs, As, rhos).reshape(-1)
+        indices = vmap(BeamCol.element_K_beamcol_indices)(i_nodeTags, j_nodeTags).reshape(-1, 2)
+        return sparse.BCOO((data, indices), shape=(ndof, ndof))
+
 #%%
 class Truss():
     '''
@@ -582,6 +648,46 @@ class Truss():
         offsets = jnp.arange(3, dtype=jnp.int32)
         dof_idx = jnp.hstack((i_tags[:, None] * 6 + offsets[None, :], j_tags[:, None] * 6 + offsets[None, :]))
         return jnp.zeros((ndof,), dtype=node_crds.dtype).at[dof_idx.ravel()].add(f_ele.ravel())
+
+    @staticmethod
+    def element_M_truss_trans(crds, A, rho, mass_type="consistent"):
+        """
+        Return 6x6 global translational mass matrix ([ux_i, uy_i, uz_i, ux_j, uy_j, uz_j]).
+        Isotropic in 3D space (R^T I_3 R = I_3), C^inf smooth everywhere without reference-axis branching.
+        """
+        if mass_type not in ("consistent", "lumped"):
+            raise ValueError(f"Unknown mass_type '{mass_type}'. Expected 'consistent' or 'lumped'.")
+        x1, y1, z1, x2, y2, z2 = crds
+        L = _safe_norm(jnp.array([x2 - x1, y2 - y1, z2 - z1]))
+        m_tot = rho * A * L
+        I3 = jnp.eye(3, dtype=crds.dtype)
+        if mass_type == "lumped":
+            return 0.5 * m_tot * jnp.eye(6, dtype=crds.dtype)
+        return (m_tot / 6.0) * jnp.block([[2.0 * I3, I3], [I3, 2.0 * I3]])
+
+    @staticmethod
+    def element_M_truss(crds, A, rho, mass_type="consistent"):
+        """Return full 12x12 global mass matrix of a 3D truss bar."""
+        m6 = Truss.element_M_truss_trans(crds, A, rho, mass_type=mass_type)
+        m12 = jnp.zeros((12, 12), dtype=m6.dtype)
+        m12 = m12.at[0:3, 0:3].set(m6[0:3, 0:3])
+        m12 = m12.at[0:3, 6:9].set(m6[0:3, 3:6])
+        m12 = m12.at[6:9, 0:3].set(m6[3:6, 0:3])
+        m12 = m12.at[6:9, 6:9].set(m6[3:6, 3:6])
+        return m12
+
+    @staticmethod
+    @partial(jit, static_argnums=(4, 5))
+    def M_truss(node_crds, prop, rhos, cnct, ndof, mass_type="consistent"):
+        """Return global mass matrix contribution of all Truss elements in sparse BCOO format (36*n_truss entries)."""
+        As = prop[:, 1]
+        i_nodeTags = jnp.asarray(cnct[:, 0], dtype=jnp.int32)
+        j_nodeTags = jnp.asarray(cnct[:, 1], dtype=jnp.int32)
+        e_crds = jnp.hstack((node_crds[i_nodeTags, :], node_crds[j_nodeTags, :]))
+        elem_fn = partial(Truss.element_M_truss_trans, mass_type=mass_type)
+        data = vmap(elem_fn)(e_crds, As, rhos).reshape(-1)
+        indices = vmap(Truss.element_K_truss_indices)(i_nodeTags, j_nodeTags).reshape(-1, 2)
+        return sparse.BCOO((data, indices), shape=(ndof, ndof))
     
 #%%
 class Quad():
@@ -1456,3 +1562,64 @@ class Quad():
         node_tags = jnp.stack((i_tags, j_tags, m_tags, n_tags), axis=1)  # (n_quad, 4)
         dof_idx = node_tags[:, :, None] * 6 + offsets[None, None, :]  # (n_quad, 4, 3)
         return jnp.zeros((ndof,), dtype=node_crds.dtype).at[dof_idx.ravel()].add(f_ele.ravel())
+
+    @staticmethod
+    def element_M_quad_local(crds, t, rho, mass_type="consistent"):
+        """
+        Return 24x24 local Mindlin-Reissner shell mass matrix via 2x2 Gauss quadrature.
+        Supports `mass_type='consistent'` and `mass_type='lumped'` (row-sum lumping).
+        """
+        if mass_type not in ("consistent", "lumped"):
+            raise ValueError(f"Unknown mass_type '{mass_type}'. Expected 'consistent' or 'lumped'.")
+        new_xys, _, _, _ = Quad.loc_crds(crds)
+        gp = 1.0 / jnp.sqrt(3.0)
+        gps = jnp.array([[gp, gp], [-gp, gp], [-gp, -gp], [gp, -gp]])
+
+        def gp_mass_kernel(rs):
+            r, s = rs[0], rs[1]
+            det_j = jnp.linalg.det(Quad.J(new_xys, r, s))
+            dA = jnp.abs(det_j)
+            N = 0.25 * jnp.array([
+                (1.0 + r) * (1.0 + s),
+                (1.0 - r) * (1.0 + s),
+                (1.0 - r) * (1.0 - s),
+                (1.0 + r) * (1.0 - s),
+            ])
+            return jnp.outer(N, N) * dA
+
+        G = jnp.sum(vmap(gp_mass_kernel)(gps), axis=0)  # (4, 4)
+        if mass_type == "lumped":
+            G = jnp.diag(jnp.sum(G, axis=1))
+
+        m_trans = rho * t
+        m_rot = rho * (t ** 3) / 12.0
+        m_drill = 1e-6 * m_rot
+        d6 = jnp.array([m_trans, m_trans, m_trans, m_rot, m_rot, m_drill], dtype=crds.dtype)
+        return jnp.kron(G, jnp.diag(d6))
+
+    @staticmethod
+    def element_M_quad(crds, t, rho, mass_type="consistent"):
+        """Return 24x24 global mass matrix of a MITC4 Quad shell element."""
+        ele_M_local = Quad.element_M_quad_local(crds, t, rho, mass_type=mass_type)
+        ele_T = Quad.T(crds)
+        return ele_T.T @ ele_M_local @ ele_T
+
+    @staticmethod
+    @partial(jit, static_argnums=(4, 5))
+    def M_quad(node_crds, prop, rhos, cnct, ndof, mass_type="consistent"):
+        """Return global mass matrix contribution of all Quad elements in sparse BCOO format."""
+        ts = prop[:, 0]
+        i_tags = jnp.asarray(cnct[:, 0], dtype=jnp.int32)
+        j_tags = jnp.asarray(cnct[:, 1], dtype=jnp.int32)
+        m_tags = jnp.asarray(cnct[:, 2], dtype=jnp.int32)
+        n_tags = jnp.asarray(cnct[:, 3], dtype=jnp.int32)
+        e_crds = jnp.hstack((
+            node_crds[i_tags, :],
+            node_crds[j_tags, :],
+            node_crds[m_tags, :],
+            node_crds[n_tags, :],
+        ))
+        elem_fn = partial(Quad.element_M_quad, mass_type=mass_type)
+        data = vmap(elem_fn)(e_crds, ts, rhos).reshape(-1)
+        indices = vmap(Quad.element_K_quad_indices)(i_tags, j_tags, m_tags, n_tags).reshape(-1, 2)
+        return sparse.BCOO((data, indices), shape=(ndof, ndof))

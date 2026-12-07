@@ -13,18 +13,20 @@ Developed by [Gaoyuan Wu](https://gaoyuanwu.github.io/) @ Princeton.
 * Automatic differentiation (AD): an easy and accurate way for gradient evaluation. The implementation of AD avoids deriving derivatives manually or trauncation errors from numerical differentiation. AD is handy for sensitivity analysis of gradient-based optimization and training of neural networks (NN) with differentiable physics.
 * Acclerated linear algebra (XLA) and just-in-time compilation: these features in JAX boost the gradient evaluation
 * Hardware acceleration: run on GPUs and TPUs for **faster** experience
-* Support 3D beam-column elements, 3D truss elements, and MITC-4 quadrilateral shell elements (with nodal, gravity body, and shell pressure loads)
+* Support 3D beam-column elements, 3D truss elements, and MITC-4 quadrilateral shell elements (with nodal, gravity body, shell pressure, and 3D seismic base-excitation loads)
+* Differentiable structural dynamics: consistent & lumped mass assembly, generalized SPD modal analysis (`modal_solve`), modal superposition (`modal_transient_solve`), and single-factorization implicit Newmark-$\beta$ transient integration (`newmark_solve`) for dynamic optimization and FE model updating
 * Shape optimization, size optimization and topology optimization with differentiable spatial filters and material interpolation (`SIMP`, `RAMP`, Heaviside projection)
 * Seamless integration with machine learning (ML) libraries via a stateless JAX PyTree functional API (`jax.jit`, `jax.grad`, `jax.vmap`, Optax, Flax)
 
 ## Overview
 An overview of the package structure of JaxSSO is shown in the following figure.
 
-* **`element.py`**: Underlying mechanics and stiffness/load formulations for structural elements — MITC-4 quadrilateral shells (`Quad`), 3D frame elements (`BeamCol`), and 3D pin-jointed bars (`Truss`), including differentiable gravity body loads and normal shell pressure loads.
-* **`model.py`**: Interactive FE model builder (`Node`, `Model`) for defining geometry, elements, supports (including prescribed displacements), and external loads.
-* **`assemblemodel.py`**: Assembles the global sparse `BCOO` stiffness matrix $\boldsymbol{K}$ and total load vector $\boldsymbol{f}$, and partitions the system into the symmetric positive-definite (SPD) free-DOF equations $\boldsymbol{K}_{uu}\boldsymbol{u}_u = \boldsymbol{b}_u$ (with legacy augmented Lagrange-multiplier assembly also available).
+* **`element.py`**: Underlying mechanics, stiffness, mass (`consistent` & `lumped`), and load formulations for structural elements — MITC-4 quadrilateral shells (`Quad`), 3D frame elements (`BeamCol`), and 3D pin-jointed bars (`Truss`), including differentiable gravity body loads and normal shell pressure loads.
+* **`model.py`**: Interactive FE model builder (`Node`, `Model`) for defining geometry, elements, supports (including prescribed displacements), concentrated nodal masses, and external loads.
+* **`assemblemodel.py`**: Assembles the global sparse `BCOO` stiffness matrix $\boldsymbol{K}$, mass matrix $\boldsymbol{M}$, and total load vector $\boldsymbol{f}$, and partitions systems into the symmetric positive-definite (SPD) free-DOF equations (with legacy augmented Lagrange-multiplier assembly also available).
 * **`solver.py`**: Differentiable forward linear solvers with custom adjoint VJPs for CPU and GPU — partitioned SPD **Cached SuperLU** (`SymmetricMode`, reusing the forward LU factorization in the adjoint pass), native-XLA **Jacobi-preconditioned Conjugate Gradient** (`cg`), and **Dense** (`jnp.linalg.solve`), plus legacy augmented `spsolve` / `cuSPARSE` / dense solvers.
-* **`functional.py`**: Stateless, JAX-PyTree functional core (`FEMesh`, `FEParams`, `from_model`, `from_arrays`, `fe_solve`, `strain_energy`) that separates static mesh topology from differentiable parameters for tracer-leak-free composition with `jax.jit`, `jax.grad`, `jax.value_and_grad`, `jax.vmap`, Optax, and Flax.
+* **`dynamics.py`**: Differentiable structural dynamics with custom VJPs — generalized modal eigensolver (`modal_solve`, supporting both frequency and mode-shape sensitivities), 3D seismic mass participation (`modal_participation`), Rayleigh damping (`rayleigh_coefficients`, `rayleigh_damping`), single-factorization implicit Newmark-$\beta$ time integration (`newmark_solve`), and modal superposition (`modal_transient_solve`).
+* **`functional.py`**: Stateless, JAX-PyTree functional core (`FEMesh`, `FEParams`, `from_model`, `from_arrays`, `assemble_k`, `assemble_m`, `fe_solve`, `strain_energy`) that separates static mesh topology from differentiable parameters for tracer-leak-free composition with `jax.jit`, `jax.grad`, `jax.value_and_grad`, `jax.vmap`, Optax, and Flax.
 * **`filters.py`**: Differentiable $O(N \cdot k)$ spatial cone kernel filters (`build_kernel_filter`, `apply_filter` via `cKDTree` + sparse `BCOO`) and topology optimization material interpolations (`simp`, `ramp`, `heaviside_projection`).
 * **`SSO_model.py` & `optimization.py`**: High-level object-oriented wrapper (`SSO_model`, `NodeParameter`, `ElementParameter`) for sensitivity analysis (`value_grad_params`) and optimization drivers (`Optimization` supporting gradient descent and NLopt SLSQP / MMA).
 
@@ -96,6 +98,8 @@ The project provides you with interactive examples with Google Colab for quick s
 * [Shape optimization of grid shell](https://colab.research.google.com/github/GaoyuanWu/JaxSSO/blob/main/Examples/Gridshell_Station_Shape.ipynb): geometry from [Favilli et al. 2024](https://github.com/cnr-isti-vclab/GeomDL4GridShell#geometric-deep-learning-for-statics-aware-grid-shells)
 
 ![Shape optimization of a grid shell](data/animations/jaxsso_iv_gridshell_station_shape.webp)
+
+* [3D arch bridge earthquake shaking, FE model updating & seismic optimization (`JaxSSO.dynamics`)](https://colab.research.google.com/github/GaoyuanWu/JaxSSO/blob/main/Examples/Bridge_Seismic_Dynamics.ipynb): modal decomposition vs. Newmark-$\beta$ under 3D seismic base excitation, inverse stiffness/damping identification from sparse noisy sensors, and 3D basket-handle arch seismic optimization.
 
 
 ## Cite us
