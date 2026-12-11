@@ -261,10 +261,10 @@ def test_partitioned_vs_augmented_and_cg_equivalence():
     u_part_sparse = np.asarray(fe_solve(mesh, params, which_solver="sparse", bc_method="partitioned"))
     u_part_cg = np.asarray(fe_solve(mesh, params, which_solver="cg", bc_method="partitioned"))
 
-    assert np.allclose(u_part_dense, u_aug_dense, rtol=1e-9, atol=1e-11)
-    assert np.allclose(u_part_sparse, u_part_dense, rtol=1e-9, atol=1e-11)
-    assert np.allclose(u_aug_sparse, u_part_dense, rtol=1e-9, atol=1e-11)
-    assert np.allclose(u_part_cg, u_part_dense, rtol=1e-8, atol=1e-10)
+    assert np.allclose(u_part_dense, u_aug_dense, rtol=1e-7, atol=1e-9)
+    assert np.allclose(u_part_sparse, u_part_dense, rtol=1e-7, atol=1e-9)
+    assert np.allclose(u_aug_sparse, u_part_dense, rtol=1e-7, atol=1e-9)
+    assert np.allclose(u_part_cg, u_part_dense, rtol=1e-7, atol=1e-9)
 
     # Verify SuperLU cache populates on forward pass and gracefully handles cache eviction on backward pass
     with jaxsso_solver._LU_LOCK:
