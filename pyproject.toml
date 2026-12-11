@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "JaxSSO"
-version = "1.1.0"
+version = "1.1.1"
 description = "A differentiable finite element analysis (FEA) solver for structural shape, size, topology, and dynamic optimization, enabled by JAX"
 readme = "README.md"
 requires-python = ">=3.9"
