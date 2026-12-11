@@ -1,4 +1,12 @@
-"""JaxSSO: Differentiable Finite Element Analysis and Structural Optimization in JAX."""
+"""
+JaxSSO: Differentiable Finite Element Analysis and Structural Optimization in JAX.
+
+Provides two complementary interfaces backed by partitioned SPD solvers:
+- Stateless PyTree functional core (`FEMesh`, `FEParams`, `fe_solve`, `strain_energy`, `dynamics`, `filters`)
+  for Tracer-free composition with `jax.jit`, `jax.grad`, `jax.vmap`, and ML pipelines.
+- Object-oriented modeling and optimization (`Model`, `SSO_model`, `Optimization`) for interactive
+  structural analysis and shape/size optimization workflows.
+"""
 
 import jax
 

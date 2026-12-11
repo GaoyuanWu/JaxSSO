@@ -1,26 +1,42 @@
-'''
-This modules take 'model' object as input and solve the linear system Ax=b ([K]{u}={f}).
+"""
+Differentiable linear solvers (`A x = b`) for finite element equilibrium and adjoint sensitivity analysis.
 
+Solvers are organized into two categories:
 
+1. Active / Recommended -- Partitioned SPD Solvers (`bc_method='partitioned'`, default)
+   Solve the reduced Symmetric Positive Definite (SPD) free-DOF system `K_uu u_u = b_free`
+   (`b_free = f_u - K_uk u_k`):
+   - `sci_partitioned_solve` (`which_solver='sparse'`, default):
+       CPU sparse direct solver via SciPy SuperLU (`splu` with `SymmetricMode=True`).
+       Caches the forward factorization in a bounded LRU cache (`_LU_CACHE`) and reuses it
+       (`trans='T'`) in the `@jax.custom_vjp` backward adjoint solve.
+   - `cg_partitioned_solve` (`which_solver='cg'`):
+       Native JAX/XLA Jacobi-preconditioned Conjugate Gradient solver (`jax.scipy.sparse.linalg.cg`)
+       with custom adjoint VJP. Runs 100% natively on CPU, GPU, and TPU (`jit` / `grad` / `vmap`).
+   - `dense_partitioned_solve` (`which_solver='dense'`):
+       Direct dense solver (`jnp.linalg.solve`) assembled directly on free DOFs via scatter-add
+       without `BCOO` sort/deduplication overhead.
 
-            
-There are multiple choices for solving linear system Ax=b from Jax.
+2. Legacy -- Augmented Saddle-Point Solvers (`bc_method='augmented'`)
+   Retained for backward compatibility with the Lagrange-multiplier augmented system
+   `K_aug u_aug = f_aug` (indefinite `(ndof + ncons) x (ndof + ncons)` matrix):
+   - `sci_sparse_solve`:
+       Legacy SciPy `spsolve` callback without forward-to-backward factorization caching.
+   - `jax_sparse_solve`:
+       Legacy experimental JAX/cuSPARSE direct solver (`jax.experimental.sparse.linalg.spsolve`),
+       used only when `bc_method='augmented'`, `which_solver='sparse'`, and `enforce_scipy_sparse=False` on GPU.
+   - `jax_dense_solve`:
+       Legacy dense solver (`jnp.linalg.solve`) on `K_aug.todense()`.
+   - `convert_BCOO_to_CSR`:
+       Legacy `BCOO`-to-`CSR` helper (unused by active solver paths).
 
-*Dense solver:
-    1. jnp.linalg.solve (fully developed)
-*Sparse solver:
-    1. jax.experimental.sparse.linalg.spsolve
-        It is sparse-direct solver, not iterative.
-        However, it is still under developement so it does not support all functionalities (such as AD)
-    2.  TODO: jax.scipy.sparse.linalg.bicgstab/cg/gmres
-        It is sparse-iterative solver. Performance needs tuning parameters.
-        It is fully developed by Jax.
-        Used by Jax-FEM: https://github.com/tianjuxue/jax-am/blob/main/jax_am/fem/solver.py
-
-*Disscussion on the CUDA GPU backend
-CPU sparse solve may be faster than GPU. From Jax-FDM:https://github.com/arpastrana/jax_fdm/blob/main/src/jax_fdm/equilibrium/sparse.py
-
-'''
+Notes on CPU vs. GPU backends:
+   For small-to-medium sparse meshes, CPU sparse direct factorization (`sci_partitioned_solve`) is often
+   faster than GPU direct sparse solvers, whereas `cg_partitioned_solve` scales natively on GPU/TPU.
+   References:
+   - JAX-FEM: https://github.com/tianjuxue/jax-am/blob/main/jax_am/fem/solver.py
+   - JAX-FDM: https://github.com/arpastrana/jax_fdm/blob/main/src/jax_fdm/equilibrium/sparse.py
+"""
 import jax
 jax.config.update("jax_enable_x64", True)
 import numpy as np
@@ -36,14 +52,15 @@ from scipy.sparse.linalg import spsolve as spsolve_scipy, splu as splu_scipy
 from scipy.sparse import csr_matrix as scipy_csr_matrix, csc_matrix as scipy_csc_matrix
 
 #------------------------------------------
-# Helper functions
+# Legacy Helpers & Augmented Saddle-Point Solvers (bc_method='augmented')
 #------------------------------------------
 @partial(jit,static_argnums=(2,))
 def convert_BCOO_to_CSR(bcoo_matrix,nse,ndof_aug):
-    '''
-    Convert matrix in BCOO format to jax.experimental.sparse.CSR,
-    with the help of vmap.
-    '''
+    """
+    [Legacy] Convert a `jax.experimental.sparse.BCOO` matrix to `jax.experimental.sparse.CSR` via `vmap`.
+
+    Retained for backward compatibility; unused by active partitioned SPD solvers.
+    """
 
     data = bcoo_matrix.data
     row_indices = bcoo_matrix.indices[:,0]
@@ -69,31 +86,32 @@ def convert_BCOO_to_CSR(bcoo_matrix,nse,ndof_aug):
                shape=(ndof_aug,ndof_aug))
 
 #------------------------------------------
-# Solvers: dense & direct
+# Legacy Solver: dense & direct (augmented)
 #------------------------------------------
 
 def jax_dense_solve(K_aug,f_aug):
-    '''
-    Direct dense solving of Ax=b using jnp.linalg.solve
+    """
+    [Legacy] Direct dense solve of `K_aug u_aug = f_aug` using `jnp.linalg.solve` (`bc_method='augmented'`).
+
+    Retained for backward compatibility. Prefer `dense_partitioned_solve` (`bc_method='partitioned'`).
 
     Parameters:
     K_aug:
-        jax.experimental.BCOO format of the augmented stiffness matrix
-    
+        jax.experimental.sparse.BCOO format of the augmented stiffness matrix.
     f_aug:
-        ndarray, RHS of the (augmented) linear system
+        ndarray, RHS of the augmented linear system.
 
     Returns:
-    u:
-        1darray of the discplacement vector corresponding to the dofs of the system
-    '''
+    u_aug:
+        1D array of augmented displacements and Lagrange multipliers.
+    """
     #Solving FEA, entended dimension
 
     
     return jnp.linalg.solve(K_aug.todense(), f_aug)
 
 #------------------------------------------
-# Solvers: sparse & direct from jax, GPU friendly
+# Legacy Solver: sparse & direct from JAX (augmented)
 #------------------------------------------
 
 # Customized vjp coz using the adjoint method, coz jax doesn't yet supported AD for 
@@ -101,32 +119,29 @@ def jax_dense_solve(K_aug,f_aug):
 
 @jax.custom_vjp
 def jax_sparse_solve(K_aug, f_aug):
-    '''
+    """
+    [Legacy] Direct sparse solve of `K_aug u_aug = f_aug` via `jax.experimental.sparse.linalg.spsolve`.
 
-    Direct sparse solving of Ax=b using the experimental module of jax.
-    jax.experimental.sparse.linalg.spsolve.
-    Support GPU.
-    Need to define custom 'vjp' to enable the auto-diff functionality.
+    Used only when `bc_method='augmented'`, `which_solver='sparse'`, and `enforce_scipy_sparse=False`
+    on a GPU backend. Prefer `sci_partitioned_solve` or `cg_partitioned_solve` (`bc_method='partitioned'`).
 
     Parameters:
     K_aug:
-        jax.experimental.BCOO format of the augmented stiffness matrix
-    
+        jax.experimental.sparse.BCOO format of the augmented stiffness matrix.
     f_aug:
-        ndarray, RHS of the (augmented) linear system
+        ndarray, RHS of the augmented linear system.
 
-        
     Returns:
-    u:
-        1darray of the discplacement vector corresponding to the dofs of the system, augmented.
-    '''
+    u_aug:
+        1D array of augmented displacements and Lagrange multipliers.
+    """
     K_aug_bcsr = sparse.BCSR.from_bcoo(K_aug) #Convert to BCSR
     return sparse.linalg.spsolve(K_aug_bcsr.data,K_aug_bcsr.indices,K_aug_bcsr.indptr,f_aug)
 
 
 def jax_sparse_solve_fwd(K_aug, f_aug):
     """
-    Forward pass of jax_sparse_solve.
+    [Legacy] Forward pass of `jax_sparse_solve`.
     """
     u_aug = jax_sparse_solve(K_aug, f_aug)
 
@@ -136,14 +151,10 @@ def jax_sparse_solve_fwd(K_aug, f_aug):
 
 def jax_sparse_solve_bwd(res, g):
     """
-    Backward pass of jax_sparse_solve.
+    [Legacy] Backward adjoint pass of `jax_sparse_solve`.
 
-    "g" is the partial derivative with respect to "u_aug", i.e., the primal output of the function "jax_sparse_solve"
-    "lambda" is the langrangian multiplier, also the solution to the adjoint equation. We solve the adjoint eq. for lambda.
-    Linear system: f(K,f)= Ku-f=0
-    vjp= -lambda.T * partial_f/partial_params, where params are (K,f)
-    To calculate this vjp, simply call jax.vjp for f(K,f) @ primal = (K,f) and tangent = lambda
-    
+    `g` is the cotangent with respect to `u_aug`. Solves the adjoint system `K_aug.T @ lambda = g`
+    and evaluates `-lambda.T @ d(K_aug u_aug - f_aug)/d(K_aug, f_aug)` via `jax.vjp`.
     """
     u_aug, K_aug, f_aug = res
 
@@ -167,30 +178,30 @@ def jax_sparse_solve_bwd(res, g):
 jax_sparse_solve.defvjp(jax_sparse_solve_fwd, jax_sparse_solve_bwd) #Register vjp for backward mode AD
 
 #------------------------------------------
-# Solvers: sparse & direct from scipy
+# Legacy Solver: sparse & direct from SciPy (augmented)
 #------------------------------------------
 
 # Customized vjp coz using the adjoint method, coz scipy doesn't supported AD
 
 @jax.custom_vjp
 def sci_sparse_solve(K_aug, f_aug):
-    '''
-    Direct sparse solving of Ax=b using pure scipy.
-    scipy.sparse.linalg.spsolve.
-    Support CPU (via host callback) and composes with vmap via sequential batching.
-    Need to define custom 'vjp' to enable the auto-diff functionality.
+    """
+    [Legacy] Direct sparse solve of `K_aug u_aug = f_aug` using `scipy.sparse.linalg.spsolve` (`bc_method='augmented'`).
+
+    Runs on CPU via `jax.pure_callback` and re-factorizes `K_aug.T` during the backward pass.
+    Retained for backward compatibility; prefer `sci_partitioned_solve` (`bc_method='partitioned'`),
+    which solves the smaller SPD `K_uu` system and caches the SuperLU factorization across passes.
 
     Parameters:
     K_aug:
-        jax.experimental.BCOO format of the augmented stiffness matrix
-    
+        jax.experimental.sparse.BCOO format of the augmented stiffness matrix.
     f_aug:
-        ndarray, RHS of the (augmented) linear system
-        
+        ndarray, RHS of the augmented linear system.
+
     Returns:
-    u:
-        1darray of the discplacement vector corresponding to the dofs of the system, augmented.
-    '''
+    u_aug:
+        1D array of augmented displacements and Lagrange multipliers.
+    """
     K_aug_nrow, K_aug_ncol = K_aug.shape
 
     def callback(data, indices, indptr, _b):
@@ -213,7 +224,7 @@ def sci_sparse_solve(K_aug, f_aug):
 
 def sci_sparse_solve_fwd(K_aug, f_aug):
     """
-    Forward pass of sci_sparse_solve.
+    [Legacy] Forward pass of `sci_sparse_solve`.
     """
     u_aug = sci_sparse_solve(K_aug, f_aug)
 
@@ -222,14 +233,10 @@ def sci_sparse_solve_fwd(K_aug, f_aug):
 
 def sci_sparse_solve_bwd(res, g):
     """
-    Backward pass of jax_sparse_solve.
+    [Legacy] Backward adjoint pass of `sci_sparse_solve` (re-factorizes `K_aug.T` on host).
 
-    "g" is the partial derivative with respect to "u_aug", i.e., the primal output of the function "jax_sparse_solve"
-    "lambda" is the langrangian multiplier, also the solution to the adjoint equation. We solve the adjoint eq. for lambda.
-    Linear system: f(K,f)= Ku-f=0
-    vjp= -lambda.T * partial_f/partial_params, where params are (K,f)
-    To calculate this vjp, simply call jax.vjp for f(K,f) @ primal = (K,f) and tangent = lambda
-    
+    `g` is the cotangent with respect to `u_aug`. Solves `K_aug.T @ lambda = g` via `sci_sparse_solve`
+    and evaluates `-lambda.T @ d(K_aug u_aug - f_aug)/d(K_aug, f_aug)` via `jax.vjp`.
     """
     u_aug, K_aug, f_aug = res
 
@@ -253,7 +260,7 @@ sci_sparse_solve.defvjp(sci_sparse_solve_fwd, sci_sparse_solve_bwd) #Register vj
 
 
 #------------------------------------------
-# Partitioned SPD Solvers (K_uu u_u = b_u)
+# Active / Recommended: Partitioned SPD Solvers (bc_method='partitioned': K_uu u_u = b_u)
 #------------------------------------------
 
 _LU_CACHE = OrderedDict()
@@ -290,7 +297,11 @@ def _wrap_bcoo_cotangent(K_uu: sparse.BCOO, grad_data: jnp.ndarray) -> sparse.BC
 
 
 def dense_partitioned_solve(K_uu: sparse.BCOO, b_free: jnp.ndarray) -> jnp.ndarray:
-    """Direct dense solve on the free-DOF stiffness matrix K_uu without BCOO deduplication overhead."""
+    """
+    [Active] Direct dense solve of `K_uu u_u = b_free` (`bc_method='partitioned'`, `which_solver='dense'`).
+
+    Assembles `K_dense` directly on free DOFs via scatter-add without `BCOO` deduplication overhead.
+    """
     n_free = K_uu.shape[0]
     if n_free == 0:
         return jnp.zeros((0,), dtype=b_free.dtype)
@@ -344,9 +355,11 @@ def _sci_lu_primal_and_token(K_uu: sparse.BCOO, b_free: jnp.ndarray):
 @jax.custom_vjp
 def sci_partitioned_solve(K_uu: sparse.BCOO, b_free: jnp.ndarray) -> jnp.ndarray:
     """
-    Sparse direct solve of K_uu u_u = b_u using SciPy SuperLU (`splu` in SymmetricMode).
+    [Active / Default] Sparse direct solve of `K_uu u_u = b_free` using SciPy SuperLU (`splu` in `SymmetricMode`).
+
+    Selected by `bc_method='partitioned'` and `which_solver='sparse'` (default).
     Caches the forward LU factorization and reuses it (`trans='T'`) in the backward adjoint solve,
-    cutting forward+backward factorization cost in half while avoiding BCOO sort/BCSR conversion.
+    cutting forward+backward factorization cost in half while avoiding `BCOO` sort/`BCSR` conversion.
     """
     u_free, _ = _sci_lu_primal_and_token(K_uu, b_free)
     return u_free
@@ -416,8 +429,10 @@ def _cg_solve_raw(data: jnp.ndarray, rows: jnp.ndarray, cols: jnp.ndarray, rhs: 
 @jax.custom_vjp
 def cg_partitioned_solve(K_uu: sparse.BCOO, b_free: jnp.ndarray) -> jnp.ndarray:
     """
-    Native JAX Jacobi-preconditioned Conjugate Gradient solver for SPD K_uu u_u = b_u.
-    Runs 100% natively on GPU, TPU, and CPU and composes with jit, grad, and vmap.
+    [Active] Native JAX Jacobi-preconditioned Conjugate Gradient solver for SPD `K_uu u_u = b_free`.
+
+    Selected by `bc_method='partitioned'` and `which_solver='cg'`.
+    Runs 100% natively on GPU, TPU, and CPU and composes with `jit`, `grad`, and `vmap`.
     """
     return _cg_solve_raw(K_uu.data, K_uu.indices[:, 0], K_uu.indices[:, 1], b_free, K_uu.shape[0], transpose=False)
 

@@ -1,6 +1,18 @@
-'''
-This modules take 'model' object as input and assemble the linear system Ax=b(Ku=f) for the solver to solve.
-'''
+"""
+Global finite element system assembly for JaxSSO (`K u = f` and mass matrix `M`).
+
+Assembly routines are organized into three groups:
+1. Active / Recommended (`bc_method='partitioned'`, default):
+   - `K_func` / `model_K`: Global unaugmented stiffness assembly (`BeamCol`, `Quad`, `Truss`) in `BCOO` format.
+   - `M_func` / `model_M`: Global consistent or lumped mass matrix assembly in `BCOO` format.
+   - `total_loads_func` / `model_total_loads`: Differentiable point, gravity, and surface-pressure load assembly.
+   - `partition_system` / `partition_matrix` / `reconstruct_u`: `O(nnz)` free-DOF partitioning (`K_uu u_u = f_u - K_uk u_k`).
+2. Legacy (`bc_method='augmented'`):
+   - `K_aug`, `f_aug`, `K_aug_func`, `f_aug_func`, `model_K_aug`, `model_f_aug`:
+     Lagrange-multiplier saddle-point assembly retained for backward compatibility.
+3. Experimental / Unused:
+   - `K_beamcol_cus`, `K_beamcol_jvp_fwd`: Prototype custom forward-mode JVP assembly (unused by active AD paths).
+"""
 #%%
 import jax
 jax.config.update("jax_enable_x64", True)
@@ -13,9 +25,7 @@ from functools import partial
 
 #%%
 #---------------------------------------------------------------------
-# Helper functions: customize sparse derivatives of K
-# This is still work in progress, intending to speed up gradient evaluation: smartly conduct AD instead of "naively".
-# TODO
+# Experimental / Unused: custom sparse forward-mode JVP prototype for K
 #---------------------------------------------------------------------
 
 # Customize jvp for functions
@@ -23,33 +33,30 @@ K_beamcol_cus = custom_jvp(BeamCol.K_beamcol_jvp,nondiff_argnums=(2,3,4)) #custo
 
 @K_beamcol_cus.defjvp
 def K_beamcol_jvp_fwd(cnct,ndof,n_bc,primals,tangents):
-    '''
-    Forward pass of the global stiffness contribution of beam-columns in JAX's sparse BCOO format.
-    This is the customized VJP version, i.e., not naively implementing the AD feature but rather taking advantage of the sparsity.
-    
+    """
+    [Experimental / Unused] Custom forward-mode JVP prototype for `BeamCol` sparse stiffness assembly.
+
+    Active optimization and sensitivity pipelines use standard `BeamCol.K_beamcol` (`vmap`) paired
+    with implicit reverse-mode `@jax.custom_vjp` solvers in `JaxSSO.solver`.
 
     Parameters:
     ----------
     node_crds:
-        ndarray storing nodal coordinates, shape of (n_node,3)
-
+        ndarray storing nodal coordinates, shape of `(n_node, 3)`.
     prop:
-        ndarray storing all sectional properties, shape 0 is n_beamcol
-
+        ndarray storing sectional properties, shape of `(n_beamcol, 6)`.
     cnct:
-        ndarray storing the connectivity matrix, shape of (n_beamcol,2)
-    
+        ndarray storing connectivity matrix, shape of `(n_beamcol, 2)`.
     ndof:
-        number of dof in the system, int
-    
+        number of DOFs in the system, int.
     n_bc:
-        number of beamcol in the system, int
-    
+        number of beam-column elements in the system, int.
+
     Returns:
     ------
     K:
-        jax.experimental.sparse.BCOO matrix
-    '''
+        `jax.experimental.sparse.BCOO` matrix.
+    """
     node_crds,prop = primals
     node_crds_dot,prop_dot= tangents
     primal_out = K_beamcol_cus(node_crds,prop,cnct,ndof,n_bc) #Forward primal call
@@ -106,42 +113,35 @@ def K_beamcol_jvp_fwd(cnct,ndof,n_bc,primals,tangents):
 
 #%%
 #---------------------------------------------------------------------
-# Helper functions: stiffness matrix
+# Stiffness Assembly & Legacy Augmented BC Helpers
 #---------------------------------------------------------------------
 @partial(jit,static_argnums=(2,3,4))
 def K_aug(known_dofs,K_BCOO,ndof,ncons,k_nse):
-    '''
-    To impose **Boundary Conditions**, we use augmented stffness matrix using Lagrangian Multiplier method as decribed here:
+    """
+    [Legacy] Build the Lagrange-multiplier augmented stiffness matrix `K_aug` (`bc_method='augmented'`).
+
+    Retained for backward compatibility; prefer `partition_system` (`bc_method='partitioned'`).
+    References:
     1. https://ethz.ch/content/dam/ethz/special-interest/baug/ibk/structural-mechanics-dam/education/femI/Presentation.pdf
     2. https://github.com/tianjuxue/jax-am/blob/main/jax_am/fem/solver.py
 
-    This is the LHS: augmented-stiffness matrix with boundary conditions applied.
-    A sparse matrix in BCOO format.
-
     Parameters
     ----------
-
-    known_dofs: 1darray
-        indices of known_dofs, i.e., dofs with imposed b.c.
-    
+    known_dofs: 1D array
+        Indices of constrained DOFs with imposed boundary conditions.
     K_BCOO: jax.experimental.sparse.BCOO
-        stiffness matrix in BCOO format
-    
+        Unaugmented global stiffness matrix in `BCOO` format.
     ndof: int
-        number of dofs in the system
-        
-    
+        Total number of DOFs in the system.
+    ncons: int
+        Number of constrained DOFs (`len(known_dofs)`).
     k_nse: int
-        number of non-zero entries of the original stiffness matrix.
-            beamcol: 12*12*n_beamcol
-            quad: 24*24*n_quad
-            ....
+        Number of stored entries in `K_BCOO` (`144*n_beamcol + 576*n_quad + 36*n_truss + 1`).
 
     Returns
     -------
-    K_aug_BCOO:jax.experimental.sparse.BCOO
-
-    '''
+    K_aug_BCOO: jax.experimental.sparse.BCOO
+    """
     data = jnp.array([0.])
     indices = jnp.array([[0,0]],dtype='int32') 
     zero_BCOO = sparse.BCOO((data,indices),shape=(ncons,ncons)) #zero entries
@@ -167,29 +167,25 @@ def K_aug(known_dofs,K_BCOO,ndof,ncons,k_nse):
 
 @partial(jit,static_argnums=(1))
 def f_aug(loads,ncons):
-    '''
-    To impose **Boundary Conditions**, we use augmented stffness matrix using Lagrangian Multiplier method as decribed here:
+    """
+    [Legacy] Build the homogeneous Lagrange-multiplier augmented RHS vector `[loads, 0]` (`bc_method='augmented'`).
+
+    Retained for backward compatibility; prefer `partition_system` (`bc_method='partitioned'`).
+    References:
     1. https://ethz.ch/content/dam/ethz/special-interest/baug/ibk/structural-mechanics-dam/education/femI/Presentation.pdf
     2. https://github.com/tianjuxue/jax-am/blob/main/jax_am/fem/solver.py
 
-    This is the RHS: augmented-loading vector.
-    A dense vector.
-
     Parameters
     ----------
+    loads: 1D array of shape `(ndof,)`
+        Global external load vector.
+    ncons: int
+        Number of constrained DOFs.
 
-    known_dofs: 1darray
-        indices of known_dofs, i.e., dofs with imposed b.c.
-    
-    loads: 1darray of shape (n_dof,)
-        loading vector
-
-    
     Returns
     -------
-    f_aug_dense: jnp.array
-        augmented RHS
-    '''
+    f_aug_dense: jnp.ndarray of shape `(ndof + ncons,)`
+    """
     #Load vector @ unknown indices
     f_aug_dense = jnp.concatenate((loads, jnp.zeros(ncons, dtype=loads.dtype))) #augmented loading vector
 
@@ -208,9 +204,10 @@ def K_func(
     cnct_trusses=None,
     prop_trusses=None,
 ):
-    '''
-    Take all the parameters and return the stiffness matrix (not augmented)
-    '''
+    """
+    [Active] Assemble the unaugmented global stiffness matrix `K` in `sparse.BCOO` format
+    across all `BeamCol`, `Quad`, and `Truss` elements.
+    """
 
     #Initial stiffness in bcoo format
     data = jnp.array([0.], dtype=node_crds.dtype)
@@ -242,9 +239,9 @@ def K_aug_func(
     cnct_trusses=None,
     prop_trusses=None,
 ):
-    '''
-    Take all the parameters and return the (augmented) stiffness matrix
-    '''
+    """
+    [Legacy] Assemble the Lagrange-multiplier augmented stiffness matrix `K_aug` (`bc_method='augmented'`).
+    """
 
     #Preparation
     ncons = known_dofs.shape[0]
@@ -272,9 +269,10 @@ def K_aug_func(
 
 
 def f_aug_func(loads, known_dofs, u_known=None, K_bcoo=None):
-    '''
-    Take all the parameters and return the (augmented) loading vector
-    '''
+    """
+    [Legacy] Assemble the Lagrange-multiplier augmented RHS vector `f_aug` (`bc_method='augmented'`),
+    supporting optional non-zero prescribed displacements `u_known`.
+    """
     ncons = known_dofs.shape[0]
     if u_known is None:
         return f_aug(loads, ncons)
@@ -426,9 +424,7 @@ def total_loads_func(
 #---------------------------------------------------------------------
         
 def model_K(model):
-    '''
-    Given a model, return the global stiffness matrix (not augmented) in BCOO format.
-    '''
+    """[Active] Given a prepared `Model`, return the unaugmented global stiffness matrix in `BCOO` format."""
     return K_func(
         model.crds,
         model.ndof,
@@ -445,7 +441,7 @@ def model_K(model):
 
 
 def model_total_loads(model):
-    """Given a prepared Model, return the total nodal + gravity + surface-pressure load vector."""
+    """[Active] Given a prepared `Model`, return the total nodal + gravity + surface-pressure load vector."""
     return total_loads_func(
         model.crds,
         model.ndof,
@@ -468,9 +464,7 @@ def model_total_loads(model):
 
 
 def model_K_aug(model):
-    '''
-    Given a model, return the global stiffness matrix (augmented) in BCOO format.
-    '''
+    """[Legacy] Given a prepared `Model`, return the augmented stiffness matrix `K_aug` (`bc_method='augmented'`)."""
     return K_aug_func(
         model.crds,
         model.ndof,
@@ -488,9 +482,7 @@ def model_K_aug(model):
 
 
 def model_f_aug(model, K_bcoo=None):
-    '''
-    Given a model, return the augmented loading vector (RHS).
-    '''
+    """[Legacy] Given a prepared `Model`, return the augmented RHS vector `f_aug` (`bc_method='augmented'`)."""
     loads = model_total_loads(model)
     u_known = getattr(model, "u_known", None)
     return f_aug_func(loads, model.known_id, u_known=u_known, K_bcoo=K_bcoo)

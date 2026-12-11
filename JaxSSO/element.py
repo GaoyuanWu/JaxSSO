@@ -1,9 +1,9 @@
-'''
-Modules including supported elements for Jax_FEA:
-    1. Beam-column
-    2. Truss
-    3. Quadrilateral shell (MITC-4)
-
+"""
+Differentiable 3D finite element formulations for JaxSSO (6 DOFs per node: `[ux, uy, uz, rx, ry, rz]`):
+    1. `BeamCol`: 3D Euler-Bernoulli beam-column element (stiffness, consistent/HRZ-lumped mass, gravity loads).
+    2. `Truss`: 3D pin-jointed axial bar element (reference-axis-free stiffness, mass, gravity loads).
+    3. `Quad`: 4-node quadrilateral Mindlin-Reissner shell element based on MITC4 theory
+       (membrane + bending/shear stiffness, mass, body gravity & normal surface pressure loads).
 
 References
 ---------
@@ -11,7 +11,7 @@ References
 2. "A First Course in the Finite Element Method, 4th Edition", Daryl L. Logan
 3. "Finite Element Analysis Fundamentals", Richard H. Gallagher
 4. PyNite: An open-source FEA solver for python; https://github.com/JWock82/PyNite
-'''
+"""
 import jax
 jax.config.update("jax_enable_x64", True)
 import jax.numpy as jnp
@@ -29,32 +29,28 @@ def _safe_norm(v, axis=None):
 
 #%%
 class BeamCol():
-    '''
-    A class for a beam-column element.
+    """
+    3D Euler-Bernoulli beam-column element (2 nodes, 12 DOFs).
 
     Parameters
     -----
     eleTag: int
-        The tag of this element
-
+        Tag/index of this element.
     i_nodeTag, j_nodeTag: int
-        The tags of the i-node and j-node
-
+        Start (`i`) and end (`j`) node tags.
     E: float
-        Young's modulus
-
+        Young's modulus.
     G: float
-        Shear modulus
-
-    Iy,Iz: float
-        Moment of inertia about local y and local z axis
-
+        Shear modulus.
+    Iy, Iz: float
+        Second moments of area about the local `y` and `z` axes.
     J: float
-        Torsional moment of inertia of cross section
-
+        Saint-Venant torsional constant of the cross-section.
     A: float
-        Area of cross section
-    '''
+        Cross-sectional area.
+    rho: float, optional
+        Material mass density for self-weight and structural dynamics (default `0.0`).
+    """
         
     def __init__(self, eleTag, i_nodeTag, j_nodeTag, E, G, Iy, Iz, J, A, rho=0.0):
         
@@ -302,33 +298,29 @@ class BeamCol():
     #@partial(jit,static_argnums=(3,4))
     @staticmethod
     def K_beamcol_jvp(node_crds,prop,cnct,ndof,n_bc):
-        '''
-        Return the global stiffness contribution of beam-columns in JAX's sparse BCOO format.
-        Forward mode jvp.
-        This is the customized JVP version, i.e., not naively implementing the AD feature but rather taking advantage of the sparsity
+        """
+        [Experimental / Unused] Deduplicated `BeamCol` sparse stiffness assembly helper for `assemblemodel.K_beamcol_cus`.
+
+        Active solver and AD pipelines use `BeamCol.K_beamcol` directly without `BCOO` sorting/deduplication.
 
         Parameters:
         ----------
         node_crds:
-            ndarray storing nodal coordinates, shape of (n_node,3)
-
+            ndarray storing nodal coordinates, shape of `(n_node, 3)`.
         prop:
-            ndarray storing all sectional properties, shape 0 is n_beamcol
-
+            ndarray storing sectional properties, shape of `(n_beamcol, 6)`.
         cnct:
-            ndarray storing the connectivity matrix, shape of (n_beamcol,2)
-        
+            ndarray storing connectivity matrix, shape of `(n_beamcol, 2)`.
         ndof:
-            number of dof in the system, int
-        
+            number of DOFs in the system, int.
         n_bc:
-            number of beamcol in the system, int
-        
+            number of beam-column elements in the system, int.
+
         Returns:
         ------
         K:
-            jax.experimental.sparse.BCOO matrix
-        '''
+            `jax.experimental.sparse.BCOO` matrix.
+        """
         # 1D array of sectional properties
         Es = prop[:,0] # Young's modulus
         Gs = prop[:,1] # Shear modulus
@@ -357,10 +349,9 @@ class BeamCol():
     
     @staticmethod
     def dK_dcrds_indices(i_nodeTag,j_nodeTag):
-        '''
-        Return the indices of dk/dcrds for each element for BCOO sparse matrix.
-        Will be vmapped later.
-        '''
+        """
+        [Experimental / Unused] Return `(864, 4)` `BCOO` tensor indices of `dK/d(crds)` for `K_beamcol_jvp_fwd`.
+        """
         K_indices = BeamCol.element_K_beamcol_indices(i_nodeTag,j_nodeTag) # Shape of (144,2), each row contains row & col info in the K matrix
         expand_K_indices = jnp.repeat(K_indices,6,axis=0) #expand the indices array for 6 coordinates of each element, shape of (864,2)
         node_indices = jnp.hstack((jnp.repeat(i_nodeTag,3),jnp.repeat(j_nodeTag,3))) #Shape of (6,), tags for nodal coordinates
@@ -370,10 +361,9 @@ class BeamCol():
 
     @staticmethod
     def dK_dprop_indices(ele_i,i_nodeTag,j_nodeTag):
-        '''
-        Return the indices of dk/dprops for each element for BCOO sparse matrix.
-        Will be vmapped later.
-        '''
+        """
+        [Experimental / Unused] Return `(864, 4)` `BCOO` tensor indices of `dK/d(prop)` for `K_beamcol_jvp_fwd`.
+        """
         K_indices = BeamCol.element_K_beamcol_indices(i_nodeTag,j_nodeTag) # Shape of (144,2), each row contains row & col info in the K matrix
         expand_K_indices = jnp.repeat(K_indices,6,axis=0) #expand the indices array for 6 coordinates of each element, shape of (864,2)
         ele_indices = jnp.repeat(ele_i,6) #Shape of (6,), tags for element
@@ -520,9 +510,12 @@ class Truss():
 
     @staticmethod
     def T(crds):
-        '''
-        Returns the transformation matrix between local and global axis.
-        '''
+        """
+        [Auxiliary] Return 12x12 local-to-global coordinate transformation matrix for a 3D truss bar.
+
+        Note: Active `K_truss` and `M_truss` assembly uses the reference-axis-free 6x6 formulations
+        `element_K_truss_trans` and `element_M_truss_trans` rather than `T^T K_local T`.
+        """
         x1, y1, z1, x2, y2, z2 = crds
         dx = x2 - x1
         dy = y2 - y1
@@ -691,35 +684,28 @@ class Truss():
     
 #%%
 class Quad():
-    '''
-    A class for a quadrilateral shell element based on MITC4 theory.
+    """
+    4-node quadrilateral Mindlin-Reissner shell element based on MITC4 theory (24 DOFs).
 
     Parameters
     -----
     eleTag: int
-        The tag of this element
-
+        Tag/index of this element.
     i_nodeTag, j_nodeTag, m_nodeTag, n_nodeTag: int
-        Node tag of i-node and j-node of the element
-    
+        Node tags of the four corner nodes (counter-clockwise).
     t: float
-        Thickness
-
+        Shell thickness.
     E: float
-        Young's modulus
-
+        Young's modulus.
     nu: float
-        Poisson's ratio
-
-    kx_mod: float
-        Stiffness modification factor for local x axis
-
-    ky_mod: float
-        Stiffness modification factor for local y axis
-
+        Poisson's ratio.
+    kx_mod: float, optional
+        Orthotropic membrane stiffness modification factor along local `x` (default `1.0`).
+    ky_mod: float, optional
+        Orthotropic membrane stiffness modification factor along local `y` (default `1.0`).
     rho: float, optional
-        Material mass density (default 0.0)
-    '''
+        Material mass density for self-weight and structural dynamics (default `0.0`).
+    """
     def __init__(self, eleTag, i_nodeTag, j_nodeTag, m_nodeTag, n_nodeTag, 
                 t, E, nu, kx_mod=1.0, ky_mod=1.0, rho=0.0):
         
@@ -757,17 +743,13 @@ class Quad():
         return area_1+area_2
     @staticmethod
     def loc_crds(crds):
-        ''' 
-        Get the nodal coordinates in local coordinate system.
-        This local coordinate system is different than coventional local coordiante of quad to avoid non-differentialbility.
+        """
+        [Active] Compute local 2D nodal coordinates and unit normals using diagonal `3 -> 1` as local `x`.
 
-        # Non-differentiable when alpha/beta == 0  
-        # which means we have to avoid the scenario when r-axis/s-axis is parallel to local x-axis
-        # in conventional local coordinate, it is very common.
-        # In our cooridinate system, the local 3-1 vector is the local x-axis. which can avoid the
-        # aforementioned issue.
-        
-        '''
+        Aligning the local `x`-axis with the `3 -> 1` diagonal (origin at node 3) prevents natural
+        coordinates (`r` or `s`) from becoming parallel to local `x`, avoiding `alpha == 0` / `beta == 0`
+        derivative singularities in `B_gamma_MITC4` during reverse-mode AD.
+        """
 
         # The vector from node 3 to other nodes
         # Node 3 is the origin of local coordinate
@@ -810,10 +792,12 @@ class Quad():
     
     @staticmethod
     def loc_crds_old(crds):
-        ''' 
-        Get the nodal coordinates in local coordinate system.
-        This local coordinate system is the coventional local coordiante of quad but causes non-differentialbility.        
-        '''
+        """
+        [Legacy / Unused] Conventional edge-aligned (`3 -> 4`) local coordinate calculation.
+
+        Superseded by `Quad.loc_crds` because edge alignment causes AD non-differentiability
+        when the natural `r` or `s` axis coincides with the local `x`-axis.
+        """
 
         # The vector from node 3 to other nodes
         X1,Y1,Z1,X2,Y2,Z2,X3,Y3,Z3,X4,Y4,Z4 = crds
@@ -856,10 +840,11 @@ class Quad():
     
     @staticmethod
     def T_old(crds):
-        '''
-        Returns the coordinate transformation matrix for the quad element.
-        This is the conventional coordinate system that may cause non-differentiability problems.
-        '''
+        """
+        [Legacy / Unused] Conventional edge-aligned (`3 -> 4`) 24x24 transformation matrix.
+
+        Superseded by `Quad.T` (diagonal `3 -> 1` local `x`-axis) to avoid AD singularities.
+        """
 
         # The vector from node 3 to other nodes
         X1,Y1,Z1,X2,Y2,Z2,X3,Y3,Z3,X4,Y4,Z4 = crds
@@ -912,9 +897,9 @@ class Quad():
       
     @staticmethod
     def T(crds):
-        '''
-        Returns the coordinate transformation matrix for the quad element.
-        '''
+        """
+        [Active] Return the 24x24 local-to-global coordinate transformation matrix (using diagonal `3 -> 1` as local `x`).
+        """
 
         # The vector from node 3 to other nodes
         X1,Y1,Z1,X2,Y2,Z2,X3,Y3,Z3,X4,Y4,Z4 = crds
@@ -980,6 +965,7 @@ class Quad():
 
     @staticmethod
     def B_kappa(new_xys, r, s, J):
+        """Return the `(3, 12)` Mindlin-Reissner plate bending curvature-displacement matrix `[B_kappa]`."""
         # Get the local coordiantes, for jit-debugging purpose only 
 
         # For bending
@@ -1071,6 +1057,7 @@ class Quad():
     
     @staticmethod
     def B_m(new_xys, r, s, J):
+        """Return the `(3, 8)` in-plane membrane strain-displacement matrix `[B_m]`."""
         # For membrane forces
         # Differentiate the interpolation functions
         # Row 1 = interpolation functions differentiated with respect to x
@@ -1272,7 +1259,7 @@ class Quad():
         We go through this for loop using standard numpy -> static operations, non-traced
         
         ------
-        This is for the local stiffness matrix for bending stresses (k_m)
+        This is for the local stiffness matrix for membrane (in-plane) stresses (k_m)
         '''
         # Step through each term in the unexpanded stiffness matrix
         # i = Unexpanded matrix row

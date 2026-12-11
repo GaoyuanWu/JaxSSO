@@ -1,7 +1,14 @@
-'''
-A module that helps to build the model for FEA.
-Functions for: adding nodes, adding supports, adding loads, etc.
-'''
+"""
+Imperative object-oriented finite element modeling interface (`Model`, `Node`) for JaxSSO.
+
+Provides methods for building meshes (`add_node`, `add_beamcol`, `add_truss`, `add_quad`),
+applying supports, loads, and masses (`add_support`, `add_nodal_load`, `set_gravity`,
+`add_quad_pressure`, `add_nodal_mass`), and running static (`solve`), modal (`modal_analysis`),
+or transient (`transient_solve`) analysis.
+
+For stateless, `jit`/`vmap`-composable functional workflows, convert a `Model` via
+`JaxSSO.functional.from_model(model)` or construct `(FEMesh, FEParams)` directly with `from_arrays(...)`.
+"""
 #%%
 import jax
 jax.config.update("jax_enable_x64", True)
@@ -14,15 +21,14 @@ from jax.tree_util import register_pytree_node_class
 
 class Node():
     """
-    Create a node.
+    3D finite element node container (6 DOFs per node: `[ux, uy, uz, rx, ry, rz]`).
 
     Attributes
     -----
     nodeTag: int 
-        the tag/index of this node
+        Tag/index of this node.
     X, Y, Z: float
-        the coordinates of thie node
-
+        Global Cartesian coordinates of this node.
     """
     
     def __init__(self, nodeTag, X, Y, Z):
@@ -32,14 +38,13 @@ class Node():
         self.Z = Z            # Global Z coordinate
 
 class Model():
-    '''
-    The FE model yet to be analyzed.
-    '''
+    """
+    Imperative finite element model for 3D frame, truss, and shell structures.
+    """
 
     def __init__(self):
         """
-        Initialize a 'Model' object.
-
+        Initialize an empty `Model` instance.
         """
 
         self.nodes = {} #dictionary for the nodes: key is nodeTag, value is a list of [nodes_x,nodes_y,nodes_z]
@@ -58,18 +63,16 @@ class Model():
         self._is_ready = False
 
     def add_node(self, nodeTag:int, X:float, Y:float, Z:float):
-        '''
-        Add a node to the model.
+        """
+        Add or update a node in the model.
 
         Parameters:
         -----
         nodeTag: int 
-            the tag/index of this node
-
+            Zero-based contiguous tag/index of this node.
         X, Y, Z: float
-            the coordinates of thie node
-
-        '''
+            Global Cartesian coordinates of this node.
+        """
         key = int(nodeTag) #key
         attr = [X,Y,Z] #attributes
         self.nodes[key] = attr # Add the new node/updating an existing node to model
@@ -396,9 +399,13 @@ class Model():
         return jnp.asarray(masses) if np.any(masses != 0.0) else None
     
     def select_solver(self, which_solver, enforce_scipy_sparse=True, bc_method='partitioned'):
-        '''
-        Determine which linear solver callable to use.
-        '''
+        """
+        Return the linear solver callable matching `(which_solver, bc_method)`.
+
+        Active default: `bc_method='partitioned'` (`'sparse'`, `'cg'`, or `'dense'` SPD free-DOF solvers).
+        Legacy compatibility: `bc_method='augmented'` (Lagrange-multiplier saddle-point solvers; uses
+        `enforce_scipy_sparse` when `which_solver='sparse'`).
+        """
         if bc_method == 'partitioned':
             if which_solver == 'dense':
                 return solver.dense_partitioned_solve
@@ -421,14 +428,17 @@ class Model():
             raise ValueError(f"Unknown bc_method '{bc_method}'. Expected 'partitioned' or 'augmented'.")
 
     def solve(self, which_solver='sparse', enforce_scipy_sparse=True, bc_method='partitioned'):
-        '''
+        """
         Solve the linear FEA system to obtain the global displacement vector `self.u`.
 
         Parameters:
-            which_solver: str, 'sparse' (cached SuperLU), 'dense', or 'cg' (native JAX Conjugate Gradient).
-            enforce_scipy_sparse: bool, used when bc_method='augmented'.
-            bc_method: str, 'partitioned' (SPD free-DOF solve, default) or 'augmented' (Lagrange multipliers).
-        '''
+            which_solver: str
+                `'sparse'` (cached SuperLU, default), `'cg'` (native JAX Conjugate Gradient), or `'dense'`.
+            enforce_scipy_sparse: bool
+                [Legacy] Only used when `bc_method='augmented'` and `which_solver='sparse'`.
+            bc_method: str
+                `'partitioned'` (active SPD free-DOF solve, default) or `'augmented'` (legacy Lagrange multipliers).
+        """
         if not self._is_ready:
             self.model_ready()
 
@@ -452,6 +462,7 @@ class Model():
     
 
     def strain_energy(self):
+        """Compute total elastic strain energy `0.5 * u^T K u` after `solve()` has been called."""
         if self.u is not None:
             K_bcoo = assemblemodel.model_K(self)
             return 0.5 * jnp.dot(self.u, assemblemodel.sparse_matvec(K_bcoo, self.u))

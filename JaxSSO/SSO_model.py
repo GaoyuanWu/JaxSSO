@@ -1,12 +1,14 @@
-'''
-The optimization module of JAX-FEA: "SSO" for structural shape optimization.
+"""
+Object-oriented structural shape and size optimization (`SSO_model`) for JaxSSO.
 
-Setting the parameters.
-Update the finite element model using the parameters.
-Set the loss function.
-Calculate the sensitivity.
-Conduct the optimization
-'''
+Parameterization workflow:
+1. Register design variables with `NodeParameter` and `ElementParameter`.
+2. Call `initialize_parameters_values()` and `set_objective(...)`.
+3. Evaluate objectives and exact adjoint sensitivities (`grad_params`, `value_grad_params`)
+   backed by partitioned SPD solvers (`bc_method='partitioned'` by default).
+
+For stateless PyTree functional optimization (`jax.jit`, `jax.vmap`, Optax/Flax), see `JaxSSO.functional`.
+"""
 #%%
 import jax
 jax.config.update("jax_enable_x64", True)
@@ -20,33 +22,27 @@ import jax.tree_util
 from . import assemblemodel,solver
 
 #------------------------------------------
-# Parameter types
-# Node coordinate, X
-# Node coordinate, Y
-# Node coordinate, Z
-# ... more to come
+# Parameter types:
+#   - Nodal coordinates (X, Y, Z)
+#   - Element properties (BeamCol, Quad, Truss)
 #------------------------------------------
 
 #%%
 class NodeParameter():
-    '''
-    A class for the pararmeters of the optimization for nodes.
+    """
+    Design variable specification for a nodal coordinate.
 
     Parameters
     --------
     nodetag: int
-        The node tag.
-    
+        Target node tag.
     X_Y_Z: int
-        Which node-coordinate is the parameter.
-        0:X, 1:Y, 2:Z
-    
-    upper_bound: float
-        Upper bound of this parameter
-    
-    lower_bound: float
-        Lower 
-    '''
+        Coordinate component index (`0`: X, `1`: Y, `2`: Z).
+    upper_bound: float, optional
+        Upper bound of this design parameter.
+    lower_bound: float, optional
+        Lower bound of this design parameter.
+    """
     def __init__(self,nodetag,X_Y_Z=2,upper_bound=None,lower_bound=None):
 
         self.tag = nodetag
@@ -55,31 +51,25 @@ class NodeParameter():
         self.lower_bound = lower_bound
 
 class ElementParameter():
-    '''
-    A class for the pararmeters of the optimization for elements.
+    """
+    Design variable specification for an element cross-sectional or material property.
 
     Parameters
     --------
-    ele_tag: int
-        The element tag.
-    
+    eletag: int
+        Target element tag.
     ele_type: int
-        'BeamCol': 0
-        'Quad': 1
-        'Truss': 2
-    
+        Element family identifier (`0`: `BeamCol`, `1`: `Quad`, `2`: `Truss`).
     prop_type: int
-        Which element property is the parameter.
-        For BeamCol: int from 0 to 5 (E, G, Iy, Iz, J, A)
-        For Quad: int from 0 to 4 (t, E, nu, kx_mod, ky_mod)
-        For Truss: int from 0 to 1 (E, A)
-
-    upper_bound: float
-        Upper bound of this parameter
-    
-    lower_bound: float
-        Lower 
-    '''
+        Property column index:
+        - `BeamCol` (`ele_type=0`): `0..5` for `(E, G, Iy, Iz, J, A)`
+        - `Quad` (`ele_type=1`): `0..4` for `(t, E, nu, kx_mod, ky_mod)`
+        - `Truss` (`ele_type=2`): `0..1` for `(E, A)`
+    upper_bound: float, optional
+        Upper bound of this design parameter.
+    lower_bound: float, optional
+        Lower bound of this design parameter.
+    """
     def __init__(self,eletag,ele_type = 0,prop_type = 0,upper_bound=None,lower_bound=None):
 
         self.tag = eletag
@@ -90,20 +80,15 @@ class ElementParameter():
 
 class SSO_model():
     """
-    Using optimization parameters to update the FE model.
+    Parameterized structural optimization wrapper around `JaxSSO.model.Model`.
 
-    Parameters:
-        1. Nodal coordinates
-        2. Connectivity for elements
-        3. Elemental properties
-    SSO_model inherits these properties and update them based on the design parameters
-
-    Conduct FEA and adjoint sensitivty analysis.
+    Maps a flat design vector `[node_params, ele_params]` to updated nodal coordinates
+    and element properties, runs differentiable FEA, and computes exact adjoint sensitivities.
     """
     def __init__(self,model):
-        '''
-        Initialize a 'SSO_model.SSO_model' object, based on the initial 'model.Model' object.
-        '''
+        """
+        Initialize an `SSO_model` wrapping a `JaxSSO.model.Model` instance.
+        """
 
         self.model  = model #Model
 
@@ -311,9 +296,12 @@ class SSO_model():
 
     @partial(jit, static_argnums=(0, 2, 3, 4))
     def params_u(self, parameter_values, which_solver='sparse', enforce_scipy_sparse=True, bc_method='partitioned'):
-        '''
-        Helper function that takes parameter values and outputs displacement vector.
-        '''
+        """
+        Solve for global displacements `u` given full design vector `parameter_values`.
+
+        Defaults to the active partitioned SPD solver (`bc_method='partitioned'`, `which_solver='sparse'`);
+        `bc_method='augmented'` and `enforce_scipy_sparse` are retained for legacy compatibility.
+        """
         node_crds, prop_beamcols, prop_quads, prop_trusses = self._unpack_design_state(parameter_values)
         K_bcoo, loads = self._assemble_k_and_loads(node_crds, prop_beamcols, prop_quads, prop_trusses)
         solver_fea = self.model.select_solver(which_solver, enforce_scipy_sparse, bc_method=bc_method)
@@ -355,18 +343,18 @@ class SSO_model():
 
     @partial(jit, static_argnums=(0, 2, 3, 4))
     def node_params_u(self, nodeparameter_values, which_solver='sparse', enforce_scipy_sparse=True, bc_method='partitioned'):
-        '''
-        Helper function that takes node parameter values and outputs displacement vector.
-        '''
+        """
+        Solve for global displacements `u` given `nodeparameter_values` (holding element parameters fixed).
+        """
         parameter_values = jnp.concatenate((nodeparameter_values, self.eleparameters_values))
         return self.params_u(parameter_values, which_solver, enforce_scipy_sparse, bc_method=bc_method)
 
     @partial(jit, static_argnums=(0, 2, 3, 4))
     def params_c(self, parameter_values, which_solver='sparse', enforce_scipy_sparse=True, bc_method='partitioned'):
-        '''
-        Helper function that takes parameter values and outputs elastic strain energy `0.5 * u^T K(theta) u`
-        (which equals `0.5 * f(theta)^T u(theta)` when support settlements `u_known` are zero).
-        '''
+        """
+        Compute elastic strain energy `0.5 * u^T K(theta) u` for `parameter_values`
+        (equals `0.5 * f(theta)^T u(theta)` when prescribed displacements `u_known` are zero).
+        """
         node_crds, prop_beamcols, prop_quads, prop_trusses = self._unpack_design_state(parameter_values)
         K_bcoo, _ = self._assemble_k_and_loads(node_crds, prop_beamcols, prop_quads, prop_trusses)
         u = self.params_u(parameter_values, which_solver, enforce_scipy_sparse, bc_method=bc_method)
@@ -374,9 +362,9 @@ class SSO_model():
 
     @partial(jit, static_argnums=(0, 2, 3, 4))
     def node_params_c(self, nodeparameter_values, which_solver='sparse', enforce_scipy_sparse=True, bc_method='partitioned'):
-        '''
-        Helper function that takes node parameters and outputs the strain energy.
-        '''
+        """
+        Compute elastic strain energy `0.5 * u^T K u` given `nodeparameter_values`.
+        """
         parameter_values = jnp.concatenate((nodeparameter_values, self.eleparameters_values))
         return self.params_c(parameter_values, which_solver, enforce_scipy_sparse, bc_method=bc_method)
     
@@ -385,10 +373,10 @@ class SSO_model():
     #-------------------------------------------------------------------------
 
     def set_objective(self,objective='strain energy',func=None,func_args=None):
-        '''
-        Set objective function for sso_model.
-        A callable f(sso_model,u,*args).
-        '''
+        """
+        Configure the optimization objective: `'strain energy'` (default) or `'user'`
+        with custom callable `func(sso_model, u, *func_args)`.
+        """
         if objective == 'strain energy':
             def SE(sso_model, u):
                 loads = assemblemodel.model_total_loads(sso_model.model)
@@ -410,9 +398,9 @@ class SSO_model():
     #-------------------------------------------------------------------------
 
     def helper_params_to_objective(self, parameter_values, which_solver='sparse', enforce_scipy_sparse=True, bc_method='partitioned'):
-        '''
-        From parameters to the objective.
-        '''
+        """
+        Evaluate the configured objective for an arbitrary `parameter_values` vector.
+        """
         if self._objective_kind == 'strain energy':
             return self.params_c(parameter_values, which_solver, enforce_scipy_sparse, bc_method=bc_method)
 
@@ -423,19 +411,19 @@ class SSO_model():
             return self.objective(self, u, *self.objective_args)
 
     def params_to_objective(self, which_solver='sparse', enforce_scipy_sparse=True, bc_method='partitioned'):
-        '''
-        Calculate the objective based on parameters
-        '''
+        """
+        Evaluate the configured objective at the current `self.parameter_values`.
+        """
         return self.helper_params_to_objective(self.parameter_values, which_solver, enforce_scipy_sparse, bc_method=bc_method)
 
     def grad_params(self, which_solver='sparse', enforce_scipy_sparse=True, bc_method='partitioned'):
-        '''
-        Calculate the gradient of the objective wrt to parameters
-        '''       
+        """
+        Compute the gradient of the objective with respect to `self.parameter_values` via implicit adjoint AD.
+        """       
         return grad(self.helper_params_to_objective, argnums=(0))(self.parameter_values, which_solver, enforce_scipy_sparse, bc_method)
 
     def value_grad_params(self, which_solver='sparse', enforce_scipy_sparse=True, bc_method='partitioned'):
-        '''
-        Calculate the value and the gradient of the objective wrt to parameters
-        '''        
+        """
+        Compute `(objective_value, grad_params)` at `self.parameter_values` (reusing the cached forward factorization in the adjoint pass when `which_solver='sparse'` and `bc_method='partitioned'`).
+        """        
         return value_and_grad(self.helper_params_to_objective, argnums=(0))(self.parameter_values, which_solver, enforce_scipy_sparse, bc_method)

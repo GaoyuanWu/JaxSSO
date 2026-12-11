@@ -1,8 +1,12 @@
 """
-A optimization module for JAX-SSO.
-Available optimizers:
-    1. Vanilla gradient descent for unconstrained problems
-    2. SLSQP for constrained problems from Nlopt (Install Nlopt: pip install nlopt) [https://nlopt.readthedocs.io/en/latest/NLopt_Python_Reference]
+Gradient-based optimization drivers for JaxSSO.
+
+Supported optimizers:
+    1. `'GD'`: Vanilla (or max-norm normalized) gradient descent for unconstrained problems.
+    2. `'SLSQP'`: Sequential Least-Squares Quadratic Programming via NLopt (`nlopt.LD_SLSQP`).
+    3. `'MMA'`: Method of Moving Asymptotes via NLopt (`nlopt.LD_MMA`).
+
+NLopt reference (`pip install nlopt`): https://nlopt.readthedocs.io/en/latest/NLopt_Python_Reference
 """
 
 
@@ -11,21 +15,22 @@ import numpy as np
 
 class Optimization():
     """
-    A class for optimization
+    Gradient-based structural optimization wrapper supporting unconstrained (`'GD'`)
+    and constrained (`'SLSQP'`, `'MMA'`) problems.
     """
 
     def __init__(self,n_x,method='GD'):
         """
-        Initialize an Optimization() object.
+        Initialize an `Optimization` driver.
         
         Parameters:
-            method: str
-                'GD': vanilla gradient descent, default
-                'SLSQP': sequential least-squares quadratic programming:
-                    Reference:Dieter Kraft, "A software package for sequential quadratic programming", Technical Report DFVLR-FB 88-28, Institut für Dynamik der Flugsysteme, Oberpfaffenhofen, July 1988.
-               
             n_x: int
-                number of parameters to optimize        
+                Number of design variables to optimize.
+            method: str
+                `'GD'`: Vanilla gradient descent (default, unconstrained only).
+                `'SLSQP'`: Sequential Least-Squares Quadratic Programming via NLopt
+                    (Dieter Kraft, Technical Report DFVLR-FB 88-28, 1988).
+                `'MMA'`: Method of Moving Asymptotes via NLopt (Svanberg, 2002).
         """
         
         self.method = method      # Optimizer
@@ -41,24 +46,20 @@ class Optimization():
 
     def set_objective(self,fun):
         """
-        The objective function to minimize, and its gradient
+        Set the objective function (returning both value and gradient) to minimize.
 
         Parameters:
         -----
         fun: callable 
-            fun(x, *args) -> tuple, (fun_value,grad_fun)
-                fun_value: float
-                    the objective value
-        
-                grad_fun: ndarry of shape (n_x,)
-                    the gradient of the objective
-
+            `fun(x) -> (fun_value, grad_fun)` where:
+                fun_value: float, objective value.
+                grad_fun: ndarray of shape `(n_x,)`, gradient of the objective.
         """   
         self.fun = fun #the objective function
 
     def set_maxiter(self,maxiter):
         """
-        Set the maximum number of iterations
+        Set the maximum number of iterations / function evaluations.
 
         Parameters:
         -----
@@ -69,7 +70,7 @@ class Optimization():
 
     def set_step_size(self,ln_rate):
         """
-        Set the step size for gradient descent
+        Set the step size (learning rate) for gradient descent (`method='GD'`).
 
         Parameters:
         -----
@@ -81,11 +82,11 @@ class Optimization():
 
     def set_GD_normalized(self,normalized=False):
         """
-        If set to 'True', the gradient will be normalized by the max(abs) of the gradient.
+        If `True`, normalize each `'GD'` step gradient by `max(abs(grad))`.
 
         Parameters:
         -----
-        ln_rate: float
+        normalized: bool
         """
         
         if normalized:
@@ -95,7 +96,7 @@ class Optimization():
     
     def set_ftol_rel(self,ftol_rel):
         """
-        Stop criteria: relative function value
+        Stopping criterion: relative objective value change tolerance.
 
         Parameters:
         -----
@@ -106,7 +107,7 @@ class Optimization():
 
     def set_ftol_abs(self,ftol_abs):
         """
-        Stop criteria: relative function value
+        Stopping criterion: absolute objective value change tolerance.
 
         Parameters:
         -----

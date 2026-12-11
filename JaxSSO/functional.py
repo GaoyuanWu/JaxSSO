@@ -383,7 +383,13 @@ def select_solver_fn(
     enforce_scipy_sparse: bool = True,
     bc_method: str = "partitioned",
 ):
-    """Return the linear solver callable matching `(which_solver, bc_method)`."""
+    """
+    Return the linear solver callable matching `(which_solver, bc_method)`.
+
+    Active default: `bc_method='partitioned'` (`'sparse'`, `'cg'`, or `'dense'` SPD free-DOF solvers).
+    Legacy compatibility: `bc_method='augmented'` (Lagrange-multiplier saddle-point solvers; uses
+    `enforce_scipy_sparse` when `which_solver='sparse'`).
+    """
     if bc_method == "partitioned":
         if which_solver == "dense":
             return solver.dense_partitioned_solve
@@ -467,7 +473,10 @@ def assemble_loads(mesh: FEMesh, params: FEParams) -> jnp.ndarray:
 
 
 def assemble_system(mesh: FEMesh, params: FEParams, bc_method: str = "partitioned"):
-    """Assemble either `(K_uu, b_free)` (`bc_method='partitioned'`) or `(K_aug, f_aug)` (`'augmented'`)."""
+    """
+    Assemble `(K_uu, b_free)` for `bc_method='partitioned'` (default SPD free-DOF system)
+    or `(K_aug, f_aug)` for `bc_method='augmented'` (legacy Lagrange-multiplier saddle-point system).
+    """
     loads = assemble_loads(mesh, params)
     if bc_method == "partitioned":
         k_bcoo = assemble_k(mesh, params)
@@ -508,7 +517,12 @@ def fe_solve(
     enforce_scipy_sparse: bool = True,
     bc_method: str = "partitioned",
 ) -> jnp.ndarray:
-    """Pure functional forward FEA solve returning global displacements `u` of shape `(ndof,)`."""
+    """
+    Pure functional forward FEA solve returning global displacements `u` of shape `(ndof,)`.
+
+    Defaults to the partitioned SPD solver (`bc_method='partitioned'`, `which_solver='sparse'`);
+    `bc_method='augmented'` and `enforce_scipy_sparse` are retained for legacy compatibility.
+    """
     solve_fn = select_solver_fn(which_solver, enforce_scipy_sparse, bc_method=bc_method)
     lhs, rhs = assemble_system(mesh, params, bc_method=bc_method)
     if bc_method == "partitioned":
@@ -527,7 +541,7 @@ def strain_energy(
     enforce_scipy_sparse: bool = True,
     bc_method: str = "partitioned",
 ) -> jnp.ndarray:
-    """Pure functional elastic strain energy `0.5 * u^T K u`."""
+    """Pure functional elastic strain energy `0.5 * u^T K u` (defaults to `bc_method='partitioned'`)."""
     u = fe_solve(
         mesh,
         params,

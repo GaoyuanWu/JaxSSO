@@ -1,5 +1,5 @@
 """
-Differentiable Structural Dynamics for JaxSSO (Plan 4).
+Differentiable Structural Dynamics for JaxSSO.
 
 Provides:
 - Generalized SPD/SPSD modal analysis (`modal_solve`, `modal_solve_free`) with custom VJP
