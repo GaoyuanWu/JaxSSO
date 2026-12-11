@@ -22,12 +22,17 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           cache: "pip"
-          cache-dependency-path: "setup.py"
+          cache-dependency-path: "pyproject.toml"
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e . pytest nlopt
+          python -m pip install -e ".[dev]"
+
+      - name: Verify package build
+        run: |
+          python -m build
+          twine check dist/*
 
       - name: Run forward and backward test suite
         run: pytest -v

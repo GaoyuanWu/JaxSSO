@@ -56,19 +56,36 @@ XLA_PYTHON_CLIENT_PREALLOCATE=false python benchmarks/benchmark_solvers.py --out
 ## Usage
 
 ### Installation
-Install it with pip: `pip install JaxSSO`
+Install from PyPI:
+```bash
+pip install JaxSSO
+```
+
+Install with optional dependency extras:
+```bash
+pip install "JaxSSO[opt]"       # Constrained optimization via NLopt (SLSQP / MMA)
+pip install "JaxSSO[ml]"        # Neural network integration via Flax and Optax
+pip install "JaxSSO[examples]"  # Mesh loading and notebooks (trimesh, jupyter)
+pip install "JaxSSO[all]"       # All optional scientific and ML dependencies
+```
+
+Or install from source in editable mode for development and running tests:
+```bash
+git clone https://github.com/GaoyuanWu/JaxSSO.git
+cd JaxSSO
+pip install -e ".[dev]"
+```
 
 ### Dependencies
-JaxSSO is written in Python and requires:
+JaxSSO is written in Python (>= 3.9) and requires:
 * [numpy](https://numpy.org/doc/stable/index.html) >= 1.22.0.
-* [JAX](https://jax.readthedocs.io/en/latest/index.html): "JAX is [Autograd](https://github.com/hips/autograd) and [XLA](https://www.tensorflow.org/xla), brought together for high-performance machine learning research." Please refer to [this link](https://github.com/google/jax#installation) for the installation of JAX.
-* [scipy](https://scipy.org/).
+* [JAX](https://jax.readthedocs.io/en/latest/index.html) >= 0.4.24: "JAX is [Autograd](https://github.com/hips/autograd) and [XLA](https://www.tensorflow.org/xla), brought together for high-performance machine learning research." Please refer to [this link](https://github.com/google/jax#installation) for GPU/TPU installation of JAX.
+* [scipy](https://scipy.org/) >= 1.9.0.
+* [matplotlib](https://matplotlib.org/) >= 3.5.0.
 
 Optional:
-* [Nlopt](https://nlopt.readthedocs.io/en/latest/): Nlopt is a library for nonlinear optimization. It has Python interface, which is implemented herein. Refer to [this link](https://nlopt.readthedocs.io/en/latest/NLopt_Installation/) for the installation of Nlopt. Alternatively, you can use `pip install nlopt`, please refer to [
-nlopt-python](https://pypi.org/project/nlopt/).
-* [Flax](https://flax.readthedocs.io/en/latest/): neural network library based on JAX. JAXSSO can be integrated with `flax`, please see `Examples/Neural_Network_Topo_Shape.ipynb`
-* [Optax](https://optax.readthedocs.io/en/latest/): optimization library based on JAX, can be used to train neural networks.
+* [NLopt](https://nlopt.readthedocs.io/en/latest/) (`pip install "JaxSSO[opt]"` or `pip install nlopt`): nonlinear optimization library providing `SLSQP` and `MMA`.
+* [Flax](https://flax.readthedocs.io/en/latest/) & [Optax](https://optax.readthedocs.io/en/latest/) (`pip install "JaxSSO[ml]"`): JAX neural network and gradient processing libraries (see `Examples/Neural_Network_Topo_Shape.ipynb`).
 
 
 

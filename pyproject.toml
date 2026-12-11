@@ -1,0 +1,88 @@
+[build-system]
+requires = ["setuptools>=77.0.3", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "JaxSSO"
+version = "1.1.0"
+description = "A differentiable finite element analysis (FEA) solver for structural shape, size, topology, and dynamic optimization, enabled by JAX"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE.txt"]
+authors = [
+    { name = "Gaoyuan Wu", email = "gaoyuanw@princeton.edu" },
+]
+keywords = [
+    "jax",
+    "automatic differentiation",
+    "finite element analysis",
+    "structural optimization",
+    "shape optimization",
+    "topology optimization",
+    "form finding",
+    "structural dynamics",
+    "differentiable physics",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+dependencies = [
+    "numpy>=1.22.0",
+    "scipy>=1.9.0",
+    "jax>=0.4.24",
+    "matplotlib>=3.5.0",
+]
+
+[project.optional-dependencies]
+opt = [
+    "nlopt>=2.7.0",
+]
+ml = [
+    "flax>=0.8.0",
+    "optax>=0.2.0",
+]
+examples = [
+    "trimesh>=3.14.0",
+    "jupyter",
+    "ipykernel",
+]
+all = [
+    "nlopt>=2.7.0",
+    "flax>=0.8.0",
+    "optax>=0.2.0",
+    "trimesh>=3.14.0",
+]
+dev = [
+    "pytest>=7.0",
+    "nlopt>=2.7.0",
+    "build>=1.0.0",
+    "twine>=5.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/GaoyuanWu/JaxSSO"
+Repository = "https://github.com/GaoyuanWu/JaxSSO"
+Issues = "https://github.com/GaoyuanWu/JaxSSO/issues"
+Changelog = "https://github.com/GaoyuanWu/JaxSSO/blob/main/CHANGELOG.md"
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+include = ["JaxSSO", "JaxSSO.*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "tests"]

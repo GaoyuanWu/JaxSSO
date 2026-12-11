@@ -4,7 +4,7 @@ import jax
 
 jax.config.update("jax_enable_x64", True)
 
-__version__ = "1.0.1"
+__version__ = "1.1.0"
 
 from . import dynamics, filters
 from .dynamics import (
