@@ -12,13 +12,20 @@ References
 3. "Finite Element Analysis Fundamentals", Richard H. Gallagher
 4. PyNite: An open-source FEA solver for python; https://github.com/JWock82/PyNite
 '''
+import jax
+jax.config.update("jax_enable_x64", True)
 import jax.numpy as jnp
 import numpy as np
 from functools import partial
-from jax import  jit,vmap,jacfwd
+from jax import jit, vmap, jacfwd
 from jax.experimental import sparse
-import jax
-jax.config.update("jax_enable_x64", True)
+
+
+def _safe_norm(v, axis=None):
+    """Euclidean norm with exact forward values and finite (zero) AD gradient at v = 0."""
+    sq = jnp.sum(v * v, axis=axis)
+    return jnp.where(sq > 0.0, jnp.sqrt(jnp.where(sq > 0.0, sq, 1.0)), 0.0)
+
 
 #%%
 class BeamCol():
@@ -49,7 +56,7 @@ class BeamCol():
         Area of cross section
     '''
         
-    def __init__(self, eleTag, i_nodeTag, j_nodeTag, E, G, Iy, Iz, J, A):
+    def __init__(self, eleTag, i_nodeTag, j_nodeTag, E, G, Iy, Iz, J, A, rho=0.0):
         
         #Inputs, Children of Pytree
         self.dofs = 2 * 6 #number of dofs of this element
@@ -62,43 +69,58 @@ class BeamCol():
         self.Iz = Iz  # The z-axis moment of inertia
         self.J = J  # The torsional constant
         self.A = A  # The cross-sectional area
+        self.rho = rho  # Material mass density (for self-weight / dynamics)
     
     @staticmethod
     def T(crds):
         '''
         Returns the transformation matrix between local and global axis.
-        Note the following convention is used:
-            Local x: longitudinal
-            Local y: local x-y plane parallel to global z, local y pointing to global +z
-            Local z: horizontal
+        Uses global Y as the default roll reference axis (matching PyNite / Logan):
+            - General case (Cxz > 0): local x along member (i -> j), local y in X-Z plane, local z = x cross y.
+            - Y-aligned case (Cxz == 0): right-handed orthonormal triad [[0, Cy, 0], [-Cy, 0, 0], [0, 0, 1]].
         Reference: http://www.gcg.ufjf.br/pub/doc132.pdf and https://www.engissol.com/Downloads/Technical%20Notes%20and%20examples.pdf
         '''
-        x1,y1,z1,x2,y2,z2 = crds
-        length = jnp.sqrt((x1 - x2)**2+(y1-y2)**2+(z1 - z2)**2) #the length
-        zero_entry = 0
-        one_entry = 1
-    
+        x1, y1, z1, x2, y2, z2 = crds
+        dx = x2 - x1
+        dy = y2 - y1
+        dz = z2 - z1
+        length = _safe_norm(jnp.array([dx, dy, dz]))
+        length_safe = jnp.where(length > 0.0, length, 1.0)
+        zero_entry = 0.0
+        one_entry = 1.0
 
-        #Projections of C 
-        Cxz_vec = jnp.array([(x2-x1)/length, zero_entry, (z2-z1)/length]) 
-        Cxz = jnp.linalg.norm(Cxz_vec,axis=0)
-        Cx = (x2-x1)/length #projection on x
-        Cy = (y2-y1)/length #projection on y
-        Cz = (z2-z1)/length #projection on z
+        # Projections of member axis
+        Cx = dx / length_safe
+        Cy = dy / length_safe
+        Cz = dz / length_safe
+        ex = jnp.array([Cx, Cy, Cz])
+        Cxz = _safe_norm(jnp.array([Cx, Cz]))
+        Cxz_safe = jnp.where(Cxz > 1e-12, Cxz, 1.0)
+        Cxy = _safe_norm(jnp.array([Cx, Cy]))
+        Cxy_safe = jnp.where(Cxy > 1e-12, Cxy, 1.0)
         sin_alpha = zero_entry
         cos_alpha = one_entry
 
-        #Check if the member only has y-difference
-        dirCos = jnp.where(Cxz==0,jnp.array([[zero_entry, Cy, zero_entry],
-                           [-Cy*cos_alpha,  zero_entry, -cos_alpha],
-                           [-Cy*cos_alpha, zero_entry, sin_alpha]]),
-                      jnp.array([[Cx,Cy,Cz],
-                                 [-1*(Cx*Cy*sin_alpha-Cz*cos_alpha)/Cxz, Cxz*sin_alpha, -1*(Cy*Cz*sin_alpha+Cx*cos_alpha)/Cxz ],
-                                 [(-Cx*Cy*cos_alpha-Cz*sin_alpha)/Cxz, Cxz*cos_alpha,(-Cy*Cz*cos_alpha+Cx*sin_alpha)/Cxz]]))
+        # Smooth Gram-Schmidt triad near global Y (Cxz <= 1e-4) anchored to global +Z reference:
+        # evaluates to [[0, Cy, 0], [-Cy, 0, 0], [0, 0, 1]] at Cx = Cz = 0 while preserving exact dT/d(x,y,z).
+        ey_y0 = jnp.array([-Cy / Cxy_safe, Cx / Cxy_safe, zero_entry])
+        ez_y0 = jnp.cross(ex, ey_y0)
+        ey_y = cos_alpha * ey_y0 + sin_alpha * ez_y0
+        ez_y = -sin_alpha * ey_y0 + cos_alpha * ez_y0
+
+        dirCos = jnp.where(
+            Cxz <= 1e-4,
+            jnp.stack([ex, ey_y, ez_y], axis=0),
+            jnp.array([
+                [Cx, Cy, Cz],
+                [-(Cx * Cy * sin_alpha - Cz * cos_alpha) / Cxz_safe, Cxz * sin_alpha, -(Cy * Cz * sin_alpha + Cx * cos_alpha) / Cxz_safe],
+                [(-Cx * Cy * cos_alpha - Cz * sin_alpha) / Cxz_safe, Cxz * cos_alpha, (-Cy * Cz * cos_alpha + Cx * sin_alpha) / Cxz_safe],
+            ]),
+        )
 
         # Build the transformation matrix
         transMatrix = jnp.zeros((12, 12))
-        transMatrix = transMatrix.at[0:3,0:3].set(dirCos)
+        transMatrix = transMatrix.at[0:3, 0:3].set(dirCos)
         transMatrix = transMatrix.at[3:6, 3:6].set(dirCos)
         transMatrix = transMatrix.at[6:9, 6:9].set(dirCos)
         transMatrix = transMatrix.at[9:12, 9:12].set(dirCos)
@@ -110,8 +132,8 @@ class BeamCol():
         Return the element's stiffness matrix WITHOUT coordinate transformation
         '''
         x1,y1,z1,x2,y2,z2 = crds
-        L = jnp.sqrt((x1 - x2)**2+(y1-y2)**2+(z1 - z2)**2) #length
-        zeros_entry = 0 #zero entry in the matrix
+        L = _safe_norm(jnp.array([x2 - x1, y2 - y1, z2 - z1])) #length
+        zeros_entry = 0.0 #zero entry in the matrix
         k = jnp.array([[A*E/L,  zeros_entry,             zeros_entry,             zeros_entry,      zeros_entry,            zeros_entry,            -A*E/L, zeros_entry,             zeros_entry,             zeros_entry,      zeros_entry,            zeros_entry],
                         [zeros_entry,      12*E*Iz/L**3,  zeros_entry,             zeros_entry,      zeros_entry,            6*E*Iz/L**2,  zeros_entry,      -12*E*Iz/L**3, zeros_entry,             zeros_entry,      zeros_entry,            6*E*Iz/L**2],
                         [zeros_entry,      zeros_entry,             12*E*Iy/L**3,  zeros_entry,      -6*E*Iy/L**2, zeros_entry,            zeros_entry,      zeros_entry,             -12*E*Iy/L**3, zeros_entry,      -6*E*Iy/L**2, zeros_entry],
@@ -131,11 +153,10 @@ class BeamCol():
     def element_K_beamcol(crds,E,G,Iy,Iz,J,A):
         '''
         Given the attributes of a beam-column. Return element's stiffness matrix in global coordinate system.
-        The element's stiffness matrix is flattened (raveled).
         '''
-        ele_K_local = BeamCol.K_local(crds,E,G,Iy,Iz,J,A) # Element's stiffness matrix, before coordinate trnasformation
-        ele_T = BeamCol.T(crds) #Coordinate transormation matrix
-        ele_K_global = jnp.matmul(jnp.linalg.solve(ele_T,ele_K_local),ele_T)
+        ele_K_local = BeamCol.K_local(crds,E,G,Iy,Iz,J,A) # Element's stiffness matrix, before coordinate transformation
+        ele_T = BeamCol.T(crds) # Orthogonal coordinate transformation matrix (T^-1 = T.T)
+        ele_K_global = ele_T.T @ ele_K_local @ ele_T
         return ele_K_global
     
     @staticmethod
@@ -143,7 +164,10 @@ class BeamCol():
         '''
         Given the node tags of a beam-column, return the corresponding indices (rows, columns) of this beam column in the global stiffness matrix.
         '''
-        indices_dof = jnp.hstack((jnp.linspace(i_nodeTag*6,i_nodeTag*6+5,6,dtype='int32'),jnp.linspace(j_nodeTag*6,j_nodeTag*6+5,6,dtype='int32'))) #indices represented the dofs of this beamcol
+        offsets = jnp.arange(6, dtype=jnp.int32)
+        i_tag = jnp.asarray(i_nodeTag, dtype=jnp.int32)
+        j_tag = jnp.asarray(j_nodeTag, dtype=jnp.int32)
+        indices_dof = jnp.hstack((i_tag * 6 + offsets, j_tag * 6 + offsets)) #indices representing the dofs of this beamcol
         rows,cols = jnp.meshgrid(indices_dof,indices_dof,indexing='ij')#rows and columns
         indices = jnp.vstack((rows.ravel(),cols.ravel())).T #indices in global stiffness matrix
         return indices
@@ -340,7 +364,7 @@ class BeamCol():
         K_indices = BeamCol.element_K_beamcol_indices(i_nodeTag,j_nodeTag) # Shape of (144,2), each row contains row & col info in the K matrix
         expand_K_indices = jnp.repeat(K_indices,6,axis=0) #expand the indices array for 6 coordinates of each element, shape of (864,2)
         node_indices = jnp.hstack((jnp.repeat(i_nodeTag,3),jnp.repeat(j_nodeTag,3))) #Shape of (6,), tags for nodal coordinates
-        xyz_id = jnp.hstack((jnp.linspace(0,2,3,dtype='int32'),jnp.linspace(0,2,3,dtype='int32'))) #Shape of (6,), xyz identifier
+        xyz_id = jnp.hstack((jnp.arange(3,dtype=jnp.int32),jnp.arange(3,dtype=jnp.int32))) #Shape of (6,), xyz identifier
         params_indices = jnp.vstack((jnp.tile(node_indices,144).T,jnp.tile(xyz_id,144).T)).T #shape of (864,2), indices for the dk_dcrds parameters
         return jnp.hstack((expand_K_indices,params_indices)) #shape of (864,4)
 
@@ -353,14 +377,118 @@ class BeamCol():
         K_indices = BeamCol.element_K_beamcol_indices(i_nodeTag,j_nodeTag) # Shape of (144,2), each row contains row & col info in the K matrix
         expand_K_indices = jnp.repeat(K_indices,6,axis=0) #expand the indices array for 6 coordinates of each element, shape of (864,2)
         ele_indices = jnp.repeat(ele_i,6) #Shape of (6,), tags for element
-        prop_id = jnp.linspace(0,5,6,dtype='int32') #Shape of (6,), property identifier
+        prop_id = jnp.arange(6,dtype=jnp.int32) #Shape of (6,), property identifier
         params_indices = jnp.vstack((jnp.tile(ele_indices,144).T,jnp.tile(prop_id,144).T)).T #shape of (864,2), indices for the dk_dcrds parameters
         return jnp.hstack((expand_K_indices,params_indices)) #shape of (864,4)
+
+    @staticmethod
+    def element_gravity_beamcol(crds, A, rho, gravity_vec):
+        """Consistent work-equivalent 12-DOF global nodal load vector for a BeamCol under gravity_vec."""
+        x1, y1, z1, x2, y2, z2 = crds
+        L = _safe_norm(jnp.array([x2 - x1, y2 - y1, z2 - z1]))
+        ele_T = BeamCol.T(crds)
+        R = ele_T[0:3, 0:3]
+        q_global = rho * A * gravity_vec  # force per unit length in global coordinates
+        qx, qy, qz = R @ q_global
+        f_local = jnp.array([
+            0.5 * qx * L,
+            0.5 * qy * L,
+            0.5 * qz * L,
+            0.0,
+            -qz * L**2 / 12.0,
+            qy * L**2 / 12.0,
+            0.5 * qx * L,
+            0.5 * qy * L,
+            0.5 * qz * L,
+            0.0,
+            qz * L**2 / 12.0,
+            -qy * L**2 / 12.0,
+        ])
+        return ele_T.T @ f_local
+
+    @staticmethod
+    @partial(jit, static_argnums=(4,))
+    def f_gravity_beamcol(node_crds, prop, rhos, cnct, ndof, gravity_vec):
+        """Assemble global consistent self-weight vector of shape (ndof,) for all BeamCol elements."""
+        As = prop[:, 5]
+        i_tags = jnp.asarray(cnct[:, 0], dtype=jnp.int32)
+        j_tags = jnp.asarray(cnct[:, 1], dtype=jnp.int32)
+        e_crds = jnp.hstack((node_crds[i_tags, :], node_crds[j_tags, :]))
+        f_ele = vmap(BeamCol.element_gravity_beamcol, in_axes=(0, 0, 0, None))(e_crds, As, rhos, gravity_vec)
+        offsets = jnp.arange(6, dtype=jnp.int32)
+        dof_idx = jnp.hstack((i_tags[:, None] * 6 + offsets[None, :], j_tags[:, None] * 6 + offsets[None, :]))
+        return jnp.zeros((ndof,), dtype=node_crds.dtype).at[dof_idx.ravel()].add(f_ele.ravel())
+
+    @staticmethod
+    def M_local(crds, Iy, Iz, A, rho, mass_type="consistent"):
+        """
+        Return 12x12 local mass matrix of a 3D Euler-Bernoulli beam-column element.
+        Supports `mass_type='consistent'` (Przemieniecki) and `mass_type='lumped'` (HRZ diagonal lumping),
+        using geometric polar inertia `Ip = Iy + Iz` for torsional inertia and matching `K_local` sign conventions.
+        """
+        if mass_type not in ("consistent", "lumped"):
+            raise ValueError(f"Unknown mass_type '{mass_type}'. Expected 'consistent' or 'lumped'.")
+        x1, y1, z1, x2, y2, z2 = crds
+        L = _safe_norm(jnp.array([x2 - x1, y2 - y1, z2 - z1]))
+        m_tot = rho * A * L
+        Ip = Iy + Iz
+
+        if mass_type == "lumped":
+            m_tr = 0.5 * m_tot
+            m_tor = 0.5 * rho * Ip * L
+            m_rot = m_tot * (L ** 2) / 78.0
+            diag = jnp.array(
+                [m_tr, m_tr, m_tr, m_tor, m_rot, m_rot, m_tr, m_tr, m_tr, m_tor, m_rot, m_rot],
+                dtype=crds.dtype,
+            )
+            return jnp.diag(diag)
+
+        c = m_tot / 420.0
+        mt = rho * Ip * L / 6.0
+        z = jnp.array(0.0, dtype=crds.dtype)
+        L2 = L * L
+        m = jnp.array([
+            [140.0 * c, z, z, z, z, z, 70.0 * c, z, z, z, z, z],
+            [z, 156.0 * c, z, z, z, 22.0 * L * c, z, 54.0 * c, z, z, z, -13.0 * L * c],
+            [z, z, 156.0 * c, z, -22.0 * L * c, z, z, z, 54.0 * c, z, 13.0 * L * c, z],
+            [z, z, z, 2.0 * mt, z, z, z, z, z, mt, z, z],
+            [z, z, -22.0 * L * c, z, 4.0 * L2 * c, z, z, z, -13.0 * L * c, z, -3.0 * L2 * c, z],
+            [z, 22.0 * L * c, z, z, z, 4.0 * L2 * c, z, 13.0 * L * c, z, z, z, -3.0 * L2 * c],
+            [70.0 * c, z, z, z, z, z, 140.0 * c, z, z, z, z, z],
+            [z, 54.0 * c, z, z, z, 13.0 * L * c, z, 156.0 * c, z, z, z, -22.0 * L * c],
+            [z, z, 54.0 * c, z, -13.0 * L * c, z, z, z, 156.0 * c, z, 22.0 * L * c, z],
+            [z, z, z, mt, z, z, z, z, z, 2.0 * mt, z, z],
+            [z, z, 13.0 * L * c, z, -3.0 * L2 * c, z, z, z, 22.0 * L * c, z, 4.0 * L2 * c, z],
+            [z, -13.0 * L * c, z, z, z, -3.0 * L2 * c, z, -22.0 * L * c, z, z, z, 4.0 * L2 * c],
+        ], dtype=crds.dtype)
+        return m
+
+    @staticmethod
+    def element_M_beamcol(crds, Iy, Iz, A, rho, mass_type="consistent"):
+        """Return 12x12 global mass matrix of a 3D beam-column element."""
+        ele_M_local = BeamCol.M_local(crds, Iy, Iz, A, rho, mass_type=mass_type)
+        ele_T = BeamCol.T(crds)
+        return ele_T.T @ ele_M_local @ ele_T
+
+    @staticmethod
+    @partial(jit, static_argnums=(4, 5))
+    def M_beamcol(node_crds, prop, rhos, cnct, ndof, mass_type="consistent"):
+        """Return global mass matrix contribution of all BeamCol elements in sparse BCOO format."""
+        Iys = prop[:, 2]
+        Izs = prop[:, 3]
+        As = prop[:, 5]
+        i_nodeTags = jnp.asarray(cnct[:, 0], dtype=jnp.int32)
+        j_nodeTags = jnp.asarray(cnct[:, 1], dtype=jnp.int32)
+        e_crds = jnp.hstack((node_crds[i_nodeTags, :], node_crds[j_nodeTags, :]))
+        elem_fn = partial(BeamCol.element_M_beamcol, mass_type=mass_type)
+        data = vmap(elem_fn)(e_crds, Iys, Izs, As, rhos).reshape(-1)
+        indices = vmap(BeamCol.element_K_beamcol_indices)(i_nodeTags, j_nodeTags).reshape(-1, 2)
+        return sparse.BCOO((data, indices), shape=(ndof, ndof))
 
 #%%
 class Truss():
     '''
-    A class for a truss element.TODO
+    A class for a 3D pin-jointed truss (axial bar) element embedded in a 6-DOF/node model.
 
     Parameters
     -----
@@ -375,53 +503,191 @@ class Truss():
 
     A: float
         Area of cross section
+
+    rho: float, optional
+        Material mass density (default 0.0)
     '''
         
-    def __init__(self, eleTag, i_nodeTag, j_nodeTag, E, A):
+    def __init__(self, eleTag, i_nodeTag, j_nodeTag, E, A, rho=0.0):
         
-        #Inputs, Children of Pytree
         self.dofs = 2 * 6 #number of dofs of this element
         self.eleTag = eleTag    # Element tag
         self.i_nodeTag = i_nodeTag # i-node tag
         self.j_nodeTag = j_nodeTag
         self.E = E  # The modulus of elasticity of the element
         self.A = A  # The cross-sectional area
+        self.rho = rho  # Material mass density
 
     @staticmethod
     def T(crds):
         '''
         Returns the transformation matrix between local and global axis.
         '''
-        x1,y1,z1,x2,y2,z2 = crds
-        length = jnp.sqrt((x1 - x2)**2+(y1-y2)**2+(z1 - z2)**2) #the length
-        zero_entry = 0
-        one_entry = 1
-    
+        x1, y1, z1, x2, y2, z2 = crds
+        dx = x2 - x1
+        dy = y2 - y1
+        dz = z2 - z1
+        length = _safe_norm(jnp.array([dx, dy, dz]))
+        length_safe = jnp.where(length > 0.0, length, 1.0)
+        zero_entry = 0.0
+        one_entry = 1.0
 
-        #Projections of C 
-        Cxz_vec = jnp.array([(x2-x1)/length, zero_entry, (z2-z1)/length]) 
-        Cxz = jnp.linalg.norm(Cxz_vec,axis=0)
-        Cx = (x2-x1)/length #projection on x
-        Cy = (y2-y1)/length #projection on y
-        Cz = (z2-z1)/length #projection on z
+        Cx = dx / length_safe
+        Cy = dy / length_safe
+        Cz = dz / length_safe
+        ex = jnp.array([Cx, Cy, Cz])
+        Cxz = _safe_norm(jnp.array([Cx, Cz]))
+        Cxz_safe = jnp.where(Cxz > 1e-12, Cxz, 1.0)
+        Cxy = _safe_norm(jnp.array([Cx, Cy]))
+        Cxy_safe = jnp.where(Cxy > 1e-12, Cxy, 1.0)
         sin_alpha = zero_entry
         cos_alpha = one_entry
 
-        #Check if the member only has y-difference
-        dirCos = jnp.where(Cxz==0,jnp.array([[zero_entry, Cy, zero_entry],
-                           [-Cy*cos_alpha, zero_entry, sin_alpha],
-                           [Cy*cos_alpha,  zero_entry, cos_alpha]]),
-                      jnp.array([[Cx,Cy,Cz],
-                            [(-Cx*Cy*cos_alpha-Cz*sin_alpha)/Cxz, Cxz*cos_alpha,(-Cy*Cz*cos_alpha+Cx*sin_alpha)/Cxz],
-                                 [(Cx*Cy*sin_alpha-Cz*cos_alpha)/Cxz, -Cxz*sin_alpha, (Cy*Cz*sin_alpha+Cx*cos_alpha)/Cxz ]]))
+        ey_y0 = jnp.array([-Cy / Cxy_safe, Cx / Cxy_safe, zero_entry])
+        ez_y0 = jnp.cross(ex, ey_y0)
+        ey_y = cos_alpha * ey_y0 + sin_alpha * ez_y0
+        ez_y = -sin_alpha * ey_y0 + cos_alpha * ez_y0
+
+        dirCos = jnp.where(
+            Cxz <= 1e-4,
+            jnp.stack([ex, ey_y, ez_y], axis=0),
+            jnp.array([
+                [Cx, Cy, Cz],
+                [(-Cx * Cy * cos_alpha - Cz * sin_alpha) / Cxz_safe, Cxz * cos_alpha, (-Cy * Cz * cos_alpha + Cx * sin_alpha) / Cxz_safe],
+                [(Cx * Cy * sin_alpha - Cz * cos_alpha) / Cxz_safe, -Cxz * sin_alpha, (Cy * Cz * sin_alpha + Cx * cos_alpha) / Cxz_safe],
+            ]),
+        )
 
         # Build the transformation matrix
         transMatrix = jnp.zeros((12, 12))
-        transMatrix = transMatrix.at[0:3,0:3].set(dirCos)
+        transMatrix = transMatrix.at[0:3, 0:3].set(dirCos)
         transMatrix = transMatrix.at[3:6, 3:6].set(dirCos)
         transMatrix = transMatrix.at[6:9, 6:9].set(dirCos)
         transMatrix = transMatrix.at[9:12, 9:12].set(dirCos)
         return transMatrix
+
+    @staticmethod
+    def K_local(crds, E, A):
+        """Return 12x12 local axial stiffness matrix of a 3D truss bar."""
+        x1, y1, z1, x2, y2, z2 = crds
+        L = _safe_norm(jnp.array([x2 - x1, y2 - y1, z2 - z1]))
+        L_safe = jnp.where(L > 0.0, L, 1.0)
+        k_ax = E * A / L_safe
+        k = jnp.zeros((12, 12))
+        k = k.at[0, 0].set(k_ax)
+        k = k.at[0, 6].set(-k_ax)
+        k = k.at[6, 0].set(-k_ax)
+        k = k.at[6, 6].set(k_ax)
+        return k
+
+    @staticmethod
+    def element_K_truss_trans(crds, E, A):
+        """
+        Return 6x6 global translational stiffness matrix ([ux_i, uy_i, uz_i, ux_j, uy_j, uz_j]).
+        Reference-axis-free outer product (EA / L) * [e e^T, -e e^T; -e e^T, e e^T], C^inf smooth everywhere.
+        """
+        x1, y1, z1, x2, y2, z2 = crds
+        dvec = jnp.array([x2 - x1, y2 - y1, z2 - z1])
+        L = _safe_norm(dvec)
+        L_safe = jnp.where(L > 0.0, L, 1.0)
+        e = dvec / L_safe
+        k3 = (E * A / L_safe) * jnp.outer(e, e)
+        return jnp.block([[k3, -k3], [-k3, k3]])
+
+    @staticmethod
+    def element_K_truss(crds, E, A):
+        """Return full 12x12 global stiffness matrix of a 3D truss bar."""
+        k6 = Truss.element_K_truss_trans(crds, E, A)
+        k12 = jnp.zeros((12, 12), dtype=k6.dtype)
+        k12 = k12.at[0:3, 0:3].set(k6[0:3, 0:3])
+        k12 = k12.at[0:3, 6:9].set(k6[0:3, 3:6])
+        k12 = k12.at[6:9, 0:3].set(k6[3:6, 0:3])
+        k12 = k12.at[6:9, 6:9].set(k6[3:6, 3:6])
+        return k12
+
+    @staticmethod
+    def element_K_truss_indices(i_nodeTag, j_nodeTag):
+        """Return (36, 2) global stiffness indices for the 6 translational DOFs of a truss element."""
+        offsets = jnp.arange(3, dtype=jnp.int32)
+        i_tag = jnp.asarray(i_nodeTag, dtype=jnp.int32)
+        j_tag = jnp.asarray(j_nodeTag, dtype=jnp.int32)
+        indices_dof = jnp.hstack((i_tag * 6 + offsets, j_tag * 6 + offsets))
+        rows, cols = jnp.meshgrid(indices_dof, indices_dof, indexing="ij")
+        return jnp.vstack((rows.ravel(), cols.ravel())).T
+
+    @staticmethod
+    @partial(jit, static_argnums=(3,))
+    def K_truss(node_crds, prop, cnct, ndof):
+        """Return global stiffness contribution of all Truss elements in sparse BCOO format (36*n_truss entries)."""
+        Es = prop[:, 0]
+        As = prop[:, 1]
+        i_nodeTags = jnp.asarray(cnct[:, 0], dtype=jnp.int32)
+        j_nodeTags = jnp.asarray(cnct[:, 1], dtype=jnp.int32)
+        e_crds = jnp.hstack((node_crds[i_nodeTags, :], node_crds[j_nodeTags, :]))
+        data = vmap(Truss.element_K_truss_trans)(e_crds, Es, As).reshape(-1)
+        indices = vmap(Truss.element_K_truss_indices)(i_nodeTags, j_nodeTags).reshape(-1, 2)
+        return sparse.BCOO((data, indices), shape=(ndof, ndof))
+
+    @staticmethod
+    def element_gravity_truss(crds, A, rho, gravity_vec):
+        """Consistent 6-DOF translational nodal load vector [fi_xyz, fj_xyz] for a Truss under gravity_vec."""
+        x1, y1, z1, x2, y2, z2 = crds
+        L = _safe_norm(jnp.array([x2 - x1, y2 - y1, z2 - z1]))
+        half_w = 0.5 * rho * A * L * gravity_vec
+        return jnp.hstack((half_w, half_w))
+
+    @staticmethod
+    @partial(jit, static_argnums=(4,))
+    def f_gravity_truss(node_crds, prop, rhos, cnct, ndof, gravity_vec):
+        """Assemble global self-weight vector of shape (ndof,) for all Truss elements."""
+        As = prop[:, 1]
+        i_tags = jnp.asarray(cnct[:, 0], dtype=jnp.int32)
+        j_tags = jnp.asarray(cnct[:, 1], dtype=jnp.int32)
+        e_crds = jnp.hstack((node_crds[i_tags, :], node_crds[j_tags, :]))
+        f_ele = vmap(Truss.element_gravity_truss, in_axes=(0, 0, 0, None))(e_crds, As, rhos, gravity_vec)
+        offsets = jnp.arange(3, dtype=jnp.int32)
+        dof_idx = jnp.hstack((i_tags[:, None] * 6 + offsets[None, :], j_tags[:, None] * 6 + offsets[None, :]))
+        return jnp.zeros((ndof,), dtype=node_crds.dtype).at[dof_idx.ravel()].add(f_ele.ravel())
+
+    @staticmethod
+    def element_M_truss_trans(crds, A, rho, mass_type="consistent"):
+        """
+        Return 6x6 global translational mass matrix ([ux_i, uy_i, uz_i, ux_j, uy_j, uz_j]).
+        Isotropic in 3D space (R^T I_3 R = I_3), C^inf smooth everywhere without reference-axis branching.
+        """
+        if mass_type not in ("consistent", "lumped"):
+            raise ValueError(f"Unknown mass_type '{mass_type}'. Expected 'consistent' or 'lumped'.")
+        x1, y1, z1, x2, y2, z2 = crds
+        L = _safe_norm(jnp.array([x2 - x1, y2 - y1, z2 - z1]))
+        m_tot = rho * A * L
+        I3 = jnp.eye(3, dtype=crds.dtype)
+        if mass_type == "lumped":
+            return 0.5 * m_tot * jnp.eye(6, dtype=crds.dtype)
+        return (m_tot / 6.0) * jnp.block([[2.0 * I3, I3], [I3, 2.0 * I3]])
+
+    @staticmethod
+    def element_M_truss(crds, A, rho, mass_type="consistent"):
+        """Return full 12x12 global mass matrix of a 3D truss bar."""
+        m6 = Truss.element_M_truss_trans(crds, A, rho, mass_type=mass_type)
+        m12 = jnp.zeros((12, 12), dtype=m6.dtype)
+        m12 = m12.at[0:3, 0:3].set(m6[0:3, 0:3])
+        m12 = m12.at[0:3, 6:9].set(m6[0:3, 3:6])
+        m12 = m12.at[6:9, 0:3].set(m6[3:6, 0:3])
+        m12 = m12.at[6:9, 6:9].set(m6[3:6, 3:6])
+        return m12
+
+    @staticmethod
+    @partial(jit, static_argnums=(4, 5))
+    def M_truss(node_crds, prop, rhos, cnct, ndof, mass_type="consistent"):
+        """Return global mass matrix contribution of all Truss elements in sparse BCOO format (36*n_truss entries)."""
+        As = prop[:, 1]
+        i_nodeTags = jnp.asarray(cnct[:, 0], dtype=jnp.int32)
+        j_nodeTags = jnp.asarray(cnct[:, 1], dtype=jnp.int32)
+        e_crds = jnp.hstack((node_crds[i_nodeTags, :], node_crds[j_nodeTags, :]))
+        elem_fn = partial(Truss.element_M_truss_trans, mass_type=mass_type)
+        data = vmap(elem_fn)(e_crds, As, rhos).reshape(-1)
+        indices = vmap(Truss.element_K_truss_indices)(i_nodeTags, j_nodeTags).reshape(-1, 2)
+        return sparse.BCOO((data, indices), shape=(ndof, ndof))
     
 #%%
 class Quad():
@@ -450,9 +716,12 @@ class Quad():
 
     ky_mod: float
         Stiffness modification factor for local y axis
+
+    rho: float, optional
+        Material mass density (default 0.0)
     '''
     def __init__(self, eleTag, i_nodeTag, j_nodeTag, m_nodeTag, n_nodeTag, 
-                t, E, nu, kx_mod=1.0, ky_mod=1.0):
+                t, E, nu, kx_mod=1.0, ky_mod=1.0, rho=0.0):
         
         #Inputs
         self.dofs = 4*6 #numbder of dofs of this element
@@ -466,6 +735,7 @@ class Quad():
         self.nu = nu  # The Poisson's ratio
         self.kx_mod = kx_mod  # The stiffness modification
         self.ky_mod = ky_mod  # The stiffness modification
+        self.rho = rho  # Material mass density
     
     
     @staticmethod 
@@ -482,8 +752,8 @@ class Quad():
         edge_34 = jnp.array([X4 - X3, Y4 - Y3, Z4 - Z3]).T
         
         
-        area_1 = jnp.linalg.norm(jnp.cross(edge_12, edge_14)) * 0.5
-        area_2 = jnp.linalg.norm(jnp.cross(edge_34, edge_32)) * 0.5
+        area_1 = _safe_norm(jnp.cross(edge_12, edge_14)) * 0.5
+        area_2 = _safe_norm(jnp.cross(edge_34, edge_32)) * 0.5
         return area_1+area_2
     @staticmethod
     def loc_crds(crds):
@@ -516,11 +786,11 @@ class Quad():
         y_axis = jnp.cross(z_axis, x_axis)
 
         # Convert the x and y axes into unit vectors
-        x_axis = x_axis/jnp.linalg.norm(x_axis)
-        y_axis = y_axis/jnp.linalg.norm(y_axis)
-        z_axis = z_axis/jnp.linalg.norm(z_axis)
-        z_axis_tri1 = z_axis_tri1/jnp.linalg.norm(z_axis_tri1) #normal based on node 1,2,3
-        z_axis_tri2 = z_axis_tri2/jnp.linalg.norm(z_axis_tri2) #normal based on node 1,3,4
+        x_axis = x_axis/_safe_norm(x_axis)
+        y_axis = y_axis/_safe_norm(y_axis)
+        z_axis = z_axis/_safe_norm(z_axis)
+        z_axis_tri1 = z_axis_tri1/_safe_norm(z_axis_tri1) #normal based on node 1,2,3
+        z_axis_tri2 = z_axis_tri2/_safe_norm(z_axis_tri2) #normal based on node 1,3,4
 
         # Calculate the local (x, y) coordinates for each node
         # Node 3 of this element is the origin
@@ -562,11 +832,11 @@ class Quad():
         y_axis = jnp.cross(z_axis, x_axis)
 
         # Convert the x and y axes into unit vectors
-        x_axis = x_axis/jnp.linalg.norm(x_axis)
-        y_axis = y_axis/jnp.linalg.norm(y_axis)
-        z_axis = z_axis/jnp.linalg.norm(z_axis)
-        z_axis_tri1 = z_axis_tri1/jnp.linalg.norm(z_axis_tri1) #normal based on node 1,2,3
-        z_axis_tri2 = z_axis_tri2/jnp.linalg.norm(z_axis_tri2) #normal based on node 1,3,4
+        x_axis = x_axis/_safe_norm(x_axis)
+        y_axis = y_axis/_safe_norm(y_axis)
+        z_axis = z_axis/_safe_norm(z_axis)
+        z_axis_tri1 = z_axis_tri1/_safe_norm(z_axis_tri1) #normal based on node 1,2,3
+        z_axis_tri2 = z_axis_tri2/_safe_norm(z_axis_tri2) #normal based on node 1,3,4
 
         # Calculate the local (x, y) coordinates for each node
         # Node 3 of this element is the origin
@@ -606,9 +876,9 @@ class Quad():
         y_axis = jnp.cross(z_axis, x_axis)
 
         # Convert the x and y axes into unit vectors
-        x_axis = x_axis/jnp.linalg.norm(x_axis)
-        y_axis = y_axis/jnp.linalg.norm(y_axis)
-        z_axis = z_axis/jnp.linalg.norm(z_axis)
+        x_axis = x_axis/_safe_norm(x_axis)
+        y_axis = y_axis/_safe_norm(y_axis)
+        z_axis = z_axis/_safe_norm(z_axis)
 
         # Create the direction cosines matrix.
         dirCos = jnp.array([x_axis,
@@ -661,9 +931,9 @@ class Quad():
         y_axis = jnp.cross(z_axis, x_axis)
 
         # Convert the x and y axes into unit vectors
-        x_axis = x_axis/jnp.linalg.norm(x_axis)
-        y_axis = y_axis/jnp.linalg.norm(y_axis)
-        z_axis = z_axis/jnp.linalg.norm(z_axis)
+        x_axis = x_axis/_safe_norm(x_axis)
+        y_axis = y_axis/_safe_norm(y_axis)
+        z_axis = z_axis/_safe_norm(z_axis)
 
         # Create the direction cosines matrix.
         dirCos = jnp.array([x_axis,
@@ -758,8 +1028,8 @@ class Quad():
         r_axis = jnp.array([(x1 + x4)/2 - (x2 + x3)/2, (y1 + y4)/2 - (y2 + y3)/2, 0.]).T
         s_axis = jnp.array([(x1 + x2)/2 - (x3 + x4)/2, (y1 + y2)/2 - (y3 + y4)/2, 0.]).T
 
-        r_axis = r_axis/jnp.linalg.norm(r_axis)
-        s_axis = s_axis/jnp.linalg.norm(s_axis)
+        r_axis = r_axis/_safe_norm(r_axis)
+        s_axis = s_axis/_safe_norm(s_axis)
 
         #alpha = arccos(dot(r_axis, x_axis))
         #beta = arccos(dot(s_axis, x_axis))
@@ -767,8 +1037,8 @@ class Quad():
         # Reference 2, Equations 5.103 and 5.104 (p. 426)
         det_J = jnp.linalg.det(J(new_xys,r,s))
 
-        gr = ((Cx + r*Bx)**2 + (Cy + r*By)**2)**0.5/(8*det_J)
-        gs = ((Ax + s*Bx)**2 + (Ay + s*By)**2)**0.5/(8*det_J)
+        gr = _safe_norm(jnp.array([Cx + r*Bx, Cy + r*By]))/(8*det_J)
+        gs = _safe_norm(jnp.array([Ax + s*Bx, Ay + s*By]))/(8*det_J)
 
         # d      =           [    w1           theta_x1             theta_y1             w2            theta_x2              theta_y2            w3             theta_x3             theta_y3         w4             theta_x4             theta_y4      ]
         gamma_rz = gr*jnp.array([[(1 + s)/2, -(y1 - y2)*(1 + s)/4, (x1 - x2)*(1 + s)/4, -(1 + s)/2,  -(y1 - y2)*(1 + s)/4, (x1 - x2)*(1 + s)/4, -(1 - s)/2, -(y4 - y3)*(1 - s)/4, (x4 - x3)*(1 - s)/4, (1 - s)/2,  -(y4 - y3)*(1 - s)/4, (x4 - x3)*(1 - s)/4]])
@@ -789,11 +1059,10 @@ class Quad():
         # In our cooridinate system, the local 3-1 vector is the local x-axis. which can avoid the
         # aforementioned issue.
         # However, here the r-axis is clockwise with respect to the x-axis.
-        # so change the sign of sin_alpha. TODO:??Really,yes......
+        # so change the sign of sin_alpha.
 
-        #Minus sign sin_alpha = -jnp.linalg.norm(jnp.cross(r_axis, x_axis)) 
-        sin_alpha = -jnp.linalg.norm(jnp.cross(r_axis, x_axis)) 
-        sin_beta = jnp.linalg.norm(jnp.cross(s_axis, x_axis)) 
+        sin_alpha = -_safe_norm(jnp.cross(r_axis, x_axis)) 
+        sin_beta = _safe_norm(jnp.cross(s_axis, x_axis)) 
 
         B_gamma_MITC4 = jnp.vstack((gamma_rz*sin_beta - gamma_sz*sin_alpha,-gamma_rz*cos_beta + gamma_sz*cos_alpha))
         
@@ -888,8 +1157,8 @@ class Quad():
         # Step through each term in the unexpanded stiffness matrix
         # i = Unexpanded matrix row
         
-        i_vec = np.linspace(0,11,12,dtype='int32')
-        j_vec = np.linspace(0,11,12,dtype='int32')
+        i_vec = np.arange(12,dtype=np.int32)
+        j_vec = np.arange(12,dtype=np.int32)
         i_arr,j_arr = np.meshgrid(i_vec,j_vec,indexing='ij')
 
         m_arr = np.array([[ 2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2],
@@ -1007,8 +1276,8 @@ class Quad():
         '''
         # Step through each term in the unexpanded stiffness matrix
         # i = Unexpanded matrix row
-        i_vec = np.linspace(0,7,8,dtype='int32')
-        j_vec = np.linspace(0,7,8,dtype='int32')
+        i_vec = np.arange(8,dtype=np.int32)
+        j_vec = np.arange(8,dtype=np.int32)
         i_arr,j_arr = np.meshgrid(i_vec,j_vec,indexing='ij')
 
         m_arr = np.array([[ 0,  0,  0,  0,  0,  0,  0,  0],
@@ -1074,23 +1343,21 @@ class Quad():
     def element_K_quad(crds, t, E, nu, kx_mod, ky_mod):
         '''
         Given the attributes of a quad. Return element's stiffness matrix in global coordinate system.
-        The element's stiffness matrix is flattened (raveled).
         '''
-        ele_Km = Quad.k_m(crds, t, E, nu, Quad.loc_crds, Quad.Cm, Quad.B_m, Quad.J, Quad.index_k_m, kx_mod, ky_mod) # Element's stiffness matrix (membrane), before coordinate trnasformation.
-        ele_Kb = Quad.k_b(crds, t, E, nu, Quad.Cb, Quad.Cs, Quad.J, Quad.B_kappa, Quad.loc_crds, Quad.B_gamma_MITC4, Quad.index_k_b, kx_mod=1.0, ky_mod=1.0) # Element's stiffness matrix (bending), before coordinate trnasformation.
+        ele_Km = Quad.k_m(crds, t, E, nu, Quad.loc_crds, Quad.Cm, Quad.B_m, Quad.J, Quad.index_k_m, kx_mod, ky_mod) # Element's stiffness matrix (membrane), before coordinate transformation.
+        ele_Kb = Quad.k_b(crds, t, E, nu, Quad.Cb, Quad.Cs, Quad.J, Quad.B_kappa, Quad.loc_crds, Quad.B_gamma_MITC4, Quad.index_k_b, kx_mod=1.0, ky_mod=1.0) # Element's stiffness matrix (bending), before coordinate transformation.
         ele_K = ele_Km + ele_Kb #Sum bending & membrane contribution
-        ele_T = Quad.T(crds) #Coordinate transormation matrix
-        ele_K_global = jnp.matmul(jnp.linalg.solve(ele_T,ele_K),ele_T)
+        ele_T = Quad.T(crds) # Orthogonal coordinate transformation matrix (T^-1 = T.T)
+        ele_K_global = ele_T.T @ ele_K @ ele_T
         return ele_K_global
 
     @staticmethod
     def element_K_quad_local(crds, t, E, nu, kx_mod, ky_mod):
         '''
-        Given the attributes of a quad. Return element's stiffness matrix in global coordinate system.
-        The element's stiffness matrix is flattened (raveled).
+        Given the attributes of a quad. Return element's stiffness matrix in local coordinate system.
         '''
-        ele_Km = Quad.k_m(crds, t, E, nu, Quad.loc_crds, Quad.Cm, Quad.B_m, Quad.J, Quad.index_k_m, kx_mod, ky_mod) # Element's stiffness matrix (membrane), before coordinate trnasformation.
-        ele_Kb = Quad.k_b(crds, t, E, nu, Quad.Cb, Quad.Cs, Quad.J, Quad.B_kappa, Quad.loc_crds, Quad.B_gamma_MITC4, Quad.index_k_b, kx_mod=1.0, ky_mod=1.0) # Element's stiffness matrix (bending), before coordinate trnasformation.
+        ele_Km = Quad.k_m(crds, t, E, nu, Quad.loc_crds, Quad.Cm, Quad.B_m, Quad.J, Quad.index_k_m, kx_mod, ky_mod) # Element's stiffness matrix (membrane), before coordinate transformation.
+        ele_Kb = Quad.k_b(crds, t, E, nu, Quad.Cb, Quad.Cs, Quad.J, Quad.B_kappa, Quad.loc_crds, Quad.B_gamma_MITC4, Quad.index_k_b, kx_mod=1.0, ky_mod=1.0) # Element's stiffness matrix (bending), before coordinate transformation.
         ele_K = ele_Km + ele_Kb #Sum bending & membrane contribution
         return ele_K
 
@@ -1099,8 +1366,12 @@ class Quad():
         '''
         Given the node tags of a quad shell, return the corresponding indices (rows, columns) of this quad in the global stiffness matrix.
         '''
-        indices_dof = jnp.hstack((jnp.linspace(i_nodeTag*6,i_nodeTag*6+5,6,dtype='int32'),jnp.linspace(j_nodeTag*6,j_nodeTag*6+5,6,dtype='int32'),
-                        jnp.linspace(m_nodeTag*6,m_nodeTag*6+5,6,dtype='int32'),jnp.linspace(n_nodeTag*6,n_nodeTag*6+5,6,dtype='int32'))) #indices represented the dofs of this quad
+        offsets = jnp.arange(6, dtype=jnp.int32)
+        i_tag = jnp.asarray(i_nodeTag, dtype=jnp.int32)
+        j_tag = jnp.asarray(j_nodeTag, dtype=jnp.int32)
+        m_tag = jnp.asarray(m_nodeTag, dtype=jnp.int32)
+        n_tag = jnp.asarray(n_nodeTag, dtype=jnp.int32)
+        indices_dof = jnp.hstack((i_tag * 6 + offsets, j_tag * 6 + offsets, m_tag * 6 + offsets, n_tag * 6 + offsets)) #indices representing the dofs of this quad
         rows,cols = jnp.meshgrid(indices_dof,indices_dof,indexing='ij')#rows and columns
         indices = jnp.vstack((rows.ravel(),cols.ravel())).T #indices in global stiffness matrix
         return indices
@@ -1114,7 +1385,7 @@ class Quad():
     @jit
     def K_local_quad(node_crds,prop,cnct):
         '''
-        Return ndarray that stores the local stiffness matrix of all beam-columns.
+        Return ndarray that stores the local stiffness matrix of all quads.
 
         Parameters:
         ----------
@@ -1145,7 +1416,7 @@ class Quad():
         m_nodeTags = cnct[:,2] # m-node tags
         n_nodeTags = cnct[:,3] # n-node tags
 
-        # Convert nodal coordinates to beamcol coordinates
+        # Convert nodal coordinates to quad coordinates
         i_crds = node_crds[i_nodeTags,:] #shape of (n_quad,3)
         j_crds = node_crds[j_nodeTags,:] #shape of (n_quad,3)
         m_crds = node_crds[m_nodeTags,:] #shape of (n_quad,3)
@@ -1154,10 +1425,11 @@ class Quad():
 
         return vmap(Quad.element_K_quad_local)(e_crds,ts,Es,nus,kx_mods,ky_mods)
 
+    @staticmethod
     @jit
     def T_quad(node_crds,cnct):
         '''
-        Return ndarray that stores all the coordinate transformation matrix of all beam-columns.
+        Return ndarray that stores all the coordinate transformation matrix of all quads.
 
         Parameters:
         ----------
@@ -1178,7 +1450,7 @@ class Quad():
         m_nodeTags = cnct[:,2] # m-node tags
         n_nodeTags = cnct[:,3] # n-node tags
 
-        # Convert nodal coordinates to beamcol coordinates
+        # Convert nodal coordinates to quad coordinates
         i_crds = node_crds[i_nodeTags,:] #shape of (n_quad,3)
         j_crds = node_crds[j_nodeTags,:] #shape of (n_quad,3)
         m_crds = node_crds[m_nodeTags,:] #shape of (n_quad,3)
@@ -1187,6 +1459,7 @@ class Quad():
 
         return vmap(Quad.T,in_axes=(0))(e_crds)
 
+    @staticmethod
     @partial(jit,static_argnums=(3))
     def K_quad(node_crds,prop,cnct,ndof):
         '''
@@ -1239,3 +1512,114 @@ class Quad():
         indices = indices.reshape(-1,2) #re-dimension to 2darray of shape (576*n_quad,2)
         K= sparse.BCOO((data,indices),shape=(ndof,ndof))
         return K
+
+    @staticmethod
+    def element_body_pressure_quad(crds, t, rho, pressure, gravity_vec):
+        """
+        Consistent 2x2 Gauss-quadrature translational nodal forces (shape (4, 3))
+        for a MITC4 Quad element under body gravity_vec and normal surface pressure.
+        Positive `pressure` acts along the element's local +z unit normal (right-hand rule).
+        """
+        new_xys, normal, _, _ = Quad.loc_crds(crds)
+        gp = 1.0 / jnp.sqrt(3.0)
+        gps = jnp.array([[gp, gp], [-gp, gp], [-gp, -gp], [gp, -gp]])
+
+        def gp_nodal_areas(rs):
+            r, s = rs[0], rs[1]
+            det_j = jnp.linalg.det(Quad.J(new_xys, r, s))
+            dA = jnp.where(det_j >= 0.0, det_j, -det_j)
+            N = 0.25 * jnp.array([
+                (1.0 + r) * (1.0 + s),
+                (1.0 - r) * (1.0 + s),
+                (1.0 - r) * (1.0 - s),
+                (1.0 + r) * (1.0 - s),
+            ])
+            return N * dA
+
+        nodal_areas = jnp.sum(vmap(gp_nodal_areas)(gps), axis=0)  # shape (4,)
+        traction = rho * t * gravity_vec + pressure * normal  # force per unit area, shape (3,)
+        return nodal_areas[:, None] * traction[None, :]  # shape (4, 3)
+
+    @staticmethod
+    @partial(jit, static_argnums=(5,))
+    def f_body_pressure_quad(node_crds, prop, rhos, pressures, cnct, ndof, gravity_vec):
+        """Assemble global self-weight + normal pressure load vector of shape (ndof,) for all Quad elements."""
+        ts = prop[:, 0]
+        i_tags = jnp.asarray(cnct[:, 0], dtype=jnp.int32)
+        j_tags = jnp.asarray(cnct[:, 1], dtype=jnp.int32)
+        m_tags = jnp.asarray(cnct[:, 2], dtype=jnp.int32)
+        n_tags = jnp.asarray(cnct[:, 3], dtype=jnp.int32)
+        e_crds = jnp.hstack((
+            node_crds[i_tags, :],
+            node_crds[j_tags, :],
+            node_crds[m_tags, :],
+            node_crds[n_tags, :],
+        ))
+        f_ele = vmap(Quad.element_body_pressure_quad, in_axes=(0, 0, 0, 0, None))(
+            e_crds, ts, rhos, pressures, gravity_vec
+        )  # shape (n_quad, 4, 3)
+        offsets = jnp.arange(3, dtype=jnp.int32)
+        node_tags = jnp.stack((i_tags, j_tags, m_tags, n_tags), axis=1)  # (n_quad, 4)
+        dof_idx = node_tags[:, :, None] * 6 + offsets[None, None, :]  # (n_quad, 4, 3)
+        return jnp.zeros((ndof,), dtype=node_crds.dtype).at[dof_idx.ravel()].add(f_ele.ravel())
+
+    @staticmethod
+    def element_M_quad_local(crds, t, rho, mass_type="consistent"):
+        """
+        Return 24x24 local Mindlin-Reissner shell mass matrix via 2x2 Gauss quadrature.
+        Supports `mass_type='consistent'` and `mass_type='lumped'` (row-sum lumping).
+        """
+        if mass_type not in ("consistent", "lumped"):
+            raise ValueError(f"Unknown mass_type '{mass_type}'. Expected 'consistent' or 'lumped'.")
+        new_xys, _, _, _ = Quad.loc_crds(crds)
+        gp = 1.0 / jnp.sqrt(3.0)
+        gps = jnp.array([[gp, gp], [-gp, gp], [-gp, -gp], [gp, -gp]])
+
+        def gp_mass_kernel(rs):
+            r, s = rs[0], rs[1]
+            det_j = jnp.linalg.det(Quad.J(new_xys, r, s))
+            dA = jnp.abs(det_j)
+            N = 0.25 * jnp.array([
+                (1.0 + r) * (1.0 + s),
+                (1.0 - r) * (1.0 + s),
+                (1.0 - r) * (1.0 - s),
+                (1.0 + r) * (1.0 - s),
+            ])
+            return jnp.outer(N, N) * dA
+
+        G = jnp.sum(vmap(gp_mass_kernel)(gps), axis=0)  # (4, 4)
+        if mass_type == "lumped":
+            G = jnp.diag(jnp.sum(G, axis=1))
+
+        m_trans = rho * t
+        m_rot = rho * (t ** 3) / 12.0
+        m_drill = 1e-6 * m_rot
+        d6 = jnp.array([m_trans, m_trans, m_trans, m_rot, m_rot, m_drill], dtype=crds.dtype)
+        return jnp.kron(G, jnp.diag(d6))
+
+    @staticmethod
+    def element_M_quad(crds, t, rho, mass_type="consistent"):
+        """Return 24x24 global mass matrix of a MITC4 Quad shell element."""
+        ele_M_local = Quad.element_M_quad_local(crds, t, rho, mass_type=mass_type)
+        ele_T = Quad.T(crds)
+        return ele_T.T @ ele_M_local @ ele_T
+
+    @staticmethod
+    @partial(jit, static_argnums=(4, 5))
+    def M_quad(node_crds, prop, rhos, cnct, ndof, mass_type="consistent"):
+        """Return global mass matrix contribution of all Quad elements in sparse BCOO format."""
+        ts = prop[:, 0]
+        i_tags = jnp.asarray(cnct[:, 0], dtype=jnp.int32)
+        j_tags = jnp.asarray(cnct[:, 1], dtype=jnp.int32)
+        m_tags = jnp.asarray(cnct[:, 2], dtype=jnp.int32)
+        n_tags = jnp.asarray(cnct[:, 3], dtype=jnp.int32)
+        e_crds = jnp.hstack((
+            node_crds[i_tags, :],
+            node_crds[j_tags, :],
+            node_crds[m_tags, :],
+            node_crds[n_tags, :],
+        ))
+        elem_fn = partial(Quad.element_M_quad, mass_type=mass_type)
+        data = vmap(elem_fn)(e_crds, ts, rhos).reshape(-1)
+        indices = vmap(Quad.element_K_quad_indices)(i_tags, j_tags, m_tags, n_tags).reshape(-1, 2)
+        return sparse.BCOO((data, indices), shape=(ndof, ndof))
